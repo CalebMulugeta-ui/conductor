@@ -1,0 +1,155 @@
+syntax = "proto3";
+
+package conductor.v1;
+
+import "conductor/v1/common.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+
+option java_multiple_files = true;
+option java_package = "dev.conductor.proto.v1";
+
+// The protocol between workers and engine nodes (SPEC §5.2).
+//
+// Workers PULL work with long polls rather than the engine PUSHING it: workers can sit behind NAT or
+// firewalls, scale independently, and apply their own back-pressure (a busy worker simply doesn't poll).
+//
+// Every task is handed out under a lease identified by an opaque task_token. Complete/Fail/Heartbeat must
+// present it; a token from an expired, re-leased task is rejected with FAILED_PRECONDITION (fencing).
+service WorkerService {
+  // Blocks up to the server's long-poll timeout. An empty task_token means "no work right now; poll again".
+  rpc PollWorkflowTask(PollWorkflowTaskRequest) returns (PollWorkflowTaskResponse);
+  rpc CompleteWorkflowTask(CompleteWorkflowTaskRequest) returns (CompleteWorkflowTaskResponse);
+  rpc FailWorkflowTask(FailWorkflowTaskRequest) returns (FailWorkflowTaskResponse);
+
+  rpc PollActivityTask(PollActivityTaskRequest) returns (PollActivityTaskResponse);
+  rpc RecordActivityHeartbeat(RecordActivityHeartbeatRequest) returns (RecordActivityHeartbeatResponse);
+  rpc CompleteActivityTask(CompleteActivityTaskRequest) returns (CompleteActivityTaskResponse);
+  rpc FailActivityTask(FailActivityTaskRequest) returns (FailActivityTaskResponse);
+}
+
+// ---------- shared ----------
+
+message Failure {
+  string type = 1;           // error class/category; matched against RetryPolicy.non_retryable_error_types
+  string message = 2;
+  bool non_retryable = 3;    // the activity itself says "don't retry this" (e.g. invalid input)
+}
+
+message RetryPolicy {
+  google.protobuf.Duration initial_interval = 1;   // default 1s
+  double backoff_coefficient = 2;                  // default 2.0
+  google.protobuf.Duration maximum_interval = 3;   // default 100s
+  int32 maximum_attempts = 4;                      // default 3; 0 = unlimited (when the policy is set)
+  repeated string non_retryable_error_types = 5;
+}
+
+message ActivityOptions {
+  google.protobuf.Duration start_to_close_timeout = 1;     // default 60s
+  google.protobuf.Duration heartbeat_timeout = 2;          // unset = no heartbeat required
+  google.protobuf.Duration schedule_to_close_timeout = 3;  // unset = no overall deadline
+  RetryPolicy retry_policy = 4;                            // unset = default policy
+}
+
+// ---------- workflow tasks ----------
+
+message PollWorkflowTaskRequest {
+  string task_queue = 1;
+  string worker_identity = 2;
+}
+
+// History events carry their attributes as JSON (the engine's canonical event encoding). Commands, the
+// input the engine must validate, are fully typed below.
+message HistoryEvent {
+  int64 seq = 1;
+  string event_type = 2;
+  google.protobuf.Timestamp timestamp = 3;
+  string attributes_json = 4;
+}
+
+message PollWorkflowTaskResponse {
+  bytes task_token = 1;
+  string workflow_id = 2;
+  string workflow_type = 3;
+  repeated HistoryEvent history = 4;   // the full history, including this task's WorkflowTaskStarted
+}
+
+message ScheduleActivityCommand {
+  int64 activity_seq = 1;
+  string activity_type = 2;
+  string task_queue = 3;               // empty = the workflow's task queue
+  Payload input = 4;
+  ActivityOptions options = 5;
+}
+
+message CompleteWorkflowCommand {
+  Payload result = 1;
+}
+
+message FailWorkflowCommand {
+  Failure failure = 1;
+}
+
+message Command {
+  oneof command {
+    ScheduleActivityCommand schedule_activity = 1;
+    CompleteWorkflowCommand complete_workflow = 2;
+    FailWorkflowCommand fail_workflow = 3;
+  }
+}
+
+message CompleteWorkflowTaskRequest {
+  bytes task_token = 1;
+  repeated Command commands = 2;
+}
+message CompleteWorkflowTaskResponse {}
+
+message FailWorkflowTaskRequest {
+  bytes task_token = 1;
+  Failure failure = 2;
+}
+message FailWorkflowTaskResponse {}
+
+// ---------- activity tasks ----------
+
+message PollActivityTaskRequest {
+  string task_queue = 1;
+  string worker_identity = 2;
+}
+
+message PollActivityTaskResponse {
+  bytes task_token = 1;
+  string workflow_id = 2;
+  int64 activity_seq = 3;
+  string activity_type = 4;
+  Payload input = 5;
+  int32 attempt = 6;
+  Payload heartbeat_details = 7;       // last details recorded by a previous attempt, to resume from
+  google.protobuf.Duration start_to_close_timeout = 8;
+  google.protobuf.Duration heartbeat_timeout = 9;
+  string idempotency_key = 10;         // "{workflow_id}/{activity_seq}", stable across attempts
+}
+
+message RecordActivityHeartbeatRequest {
+  bytes task_token = 1;
+  Payload details = 2;
+}
+message RecordActivityHeartbeatResponse {}
+
+message CompleteActivityTaskRequest {
+  bytes task_token = 1;
+  Payload result = 2;
+}
+message CompleteActivityTaskResponse {}
+
+message FailActivityTaskRequest {
+  bytes task_token = 1;
+  Failure failure = 2;
+}
+message FailActivityTaskResponse {}
+
+// Internal encoding of task_token. Workers must treat the token as opaque bytes.
+message TaskToken {
+  int64 task_id = 1;
+  string lease_token = 2;
+}

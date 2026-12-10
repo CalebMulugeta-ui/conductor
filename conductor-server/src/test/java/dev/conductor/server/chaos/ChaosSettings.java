@@ -16,6 +16,7 @@ final class ChaosSettings {
             "conductor.workflow-task.retry-initial-interval", "100ms",
             "conductor.workflow-task.retry-maximum-interval", "1s",
             "conductor.reaper.interval", "100ms",
+            "conductor.timers.interval", "100ms",
             "conductor.poll.long-poll-timeout", "5s",
             "conductor.poll.recheck-interval", "500ms");
 

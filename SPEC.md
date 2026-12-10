@@ -148,7 +148,8 @@ tasks (
   workflow_id         text NOT NULL,
   kind                text NOT NULL,              -- WORKFLOW | ACTIVITY
   task_queue          text NOT NULL,
-  activity_seq        bigint,                     -- command seq the activity belongs to
+  scheduled_event_seq bigint NOT NULL,            -- seq of the *TaskScheduled event that created it
+  activity_seq        bigint,                     -- SDK command seq the activity belongs to
   activity_type       text,
   input               jsonb,
   status              text NOT NULL,              -- PENDING | LEASED | COMPLETED
@@ -164,6 +165,7 @@ tasks (
   last_failure        jsonb,
   created_at          timestamptz NOT NULL
 )
+-- UNIQUE (workflow_id, scheduled_event_seq): one task per scheduling event, never a duplicate.
 -- Partial indexes keep queue scans fast as completed rows accumulate:
 --   (task_queue, kind, visible_at) WHERE status = 'PENDING'
 --   (lease_expires_at)            WHERE status = 'LEASED'
@@ -191,6 +193,7 @@ event_outbox (
 - **Plain JDBC (`JdbcClient`), not JPA/Hibernate.** Event sourcing is append-only inserts and hand-tuned queue queries (`SKIP LOCKED`, `ON CONFLICT`, partial indexes). An ORM's dirty checking and entity caching add nothing here and hide the SQL the correctness argument depends on.
 - **`jsonb` for event attributes, not protobuf bytes.** History stays readable and queryable in `psql` (`attributes->>'activityType'`), which matters a lot while debugging. The cost is larger rows. The schema is enforced in Java by typed event records.
 - **The queue in Postgres, not in Kafka or Redis.** Tasks must be created *in the same transaction* as the events that cause them. If the queue lived elsewhere, we'd need two-phase commit or an outbox just to enqueue work, which is exactly the dual-write bug durable engines exist to avoid. `FOR UPDATE SKIP LOCKED` lets many pollers dequeue concurrently without blocking each other. Kafka is used only for *publishing* events to outside consumers (M6), via an outbox.
+- **One transition primitive: decide, then evolve.** `EventStore.transition(workflowId, decider)` locks the execution row, replays history into `WorkflowState`, asks the decider (a function `state → new events`) what happens next, validates each new event by applying it to the state (`WorkflowState.apply` throws on an illegal transition), then inserts the events, creates the tasks they imply and updates the projection. Every feature (task completion, timers, signals) is a new decider, not a new write path.
 - **A row lock on `workflow_executions` per transition (pessimistic).** Every transition begins with `SELECT … FOR UPDATE` on the execution row, so transitions for one workflow are serialized while different workflows run fully in parallel. *Alternative:* optimistic concurrency with a `version` column and retry on conflict. That is better under low contention but needs retry loops everywhere. Per-workflow contention is low and the lock is held for milliseconds, so the simpler pessimistic version wins. The `(workflow_id, seq)` primary key is a second safety net: a bug that tried to write a duplicate event would fail loudly instead of forking history.
 
 ### 4.3 History event types
@@ -220,7 +223,7 @@ event_outbox (
 
 | Method | Path | Behavior |
 |---|---|---|
-| `POST` | `/workflows` | Body `{workflowId?, workflowType, taskQueue, input}`. Returns `201` with the execution. **Idempotent:** if `workflowId` already exists it returns `200` with the existing execution, so clients can safely retry a start after a network timeout. |
+| `POST` | `/workflows` | Body `{workflowId?, workflowType, taskQueue, input}`. Returns `201` with the execution. **Idempotent:** if `workflowId` already exists with the same type and queue, it returns `200` with the existing execution, so clients can safely retry a start after a network timeout. The same id with a different type or queue is `409`. |
 | `GET` | `/workflows/{id}` | Status, result/failure and timestamps. `404` if unknown. |
 | `GET` | `/workflows/{id}/history` | Full event list (debugging, demo, tests). |
 | `POST` | `/workflows/{id}/signals/{name}` | M4. Appends `SignalReceived` and schedules a workflow task. `409` if the workflow is closed. |

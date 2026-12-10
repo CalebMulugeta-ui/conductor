@@ -1,11 +1,8 @@
 package dev.conductor.testkit;
 
-import dev.conductor.proto.v1.Command;
 import dev.conductor.proto.v1.CompleteActivityTaskRequest;
-import dev.conductor.proto.v1.CompleteWorkflowCommand;
 import dev.conductor.proto.v1.CompleteWorkflowTaskRequest;
 import dev.conductor.proto.v1.FailActivityTaskRequest;
-import dev.conductor.proto.v1.FailWorkflowCommand;
 import dev.conductor.proto.v1.FailWorkflowTaskRequest;
 import dev.conductor.proto.v1.Failure;
 import dev.conductor.proto.v1.PollActivityTaskRequest;
@@ -19,8 +16,6 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -122,25 +117,14 @@ public final class TestWorker implements AutoCloseable {
                     .setFailure(failure("UnknownWorkflowType", task.getWorkflowType(), false)).build());
             return;
         }
-        WorkflowContext ctx = new WorkflowContext(task.getWorkflowId(), task.getHistoryList());
-        List<Command> commands = new ArrayList<>();
-        try {
-            String result = function.run(ctx, ctx.inputJson());
-            commands.addAll(ctx.commands());
-            CompleteWorkflowCommand.Builder complete = CompleteWorkflowCommand.newBuilder();
-            if (result != null) {
-                complete.setResult(WorkflowContext.payload(result));
-            }
-            commands.add(Command.newBuilder().setCompleteWorkflow(complete).build());
-        } catch (WorkflowBlocked blocked) {
-            commands.addAll(ctx.commands());
-        } catch (Exception e) {
-            commands.addAll(ctx.commands());
-            commands.add(Command.newBuilder().setFailWorkflow(FailWorkflowCommand.newBuilder()
-                    .setFailure(failure(e.getClass().getSimpleName(), String.valueOf(e.getMessage()), false))).build());
+        WorkflowTaskResult result = WorkflowReplayer.replay(function, task.getWorkflowId(), task.getHistoryList());
+        if (result.failure() != null) {
+            stub.failWorkflowTask(FailWorkflowTaskRequest.newBuilder().setTaskToken(task.getTaskToken())
+                    .setFailure(result.failure()).build());
+            return;
         }
         stub.completeWorkflowTask(CompleteWorkflowTaskRequest.newBuilder()
-                .setTaskToken(task.getTaskToken()).addAllCommands(commands).build());
+                .setTaskToken(task.getTaskToken()).addAllCommands(result.commands()).build());
     }
 
     // ---------- activity tasks ----------
@@ -198,7 +182,7 @@ public final class TestWorker implements AutoCloseable {
         return stub.withDeadlineAfter(pollDeadline.toMillis(), TimeUnit.MILLISECONDS);
     }
 
-    private static Failure failure(String type, String message, boolean nonRetryable) {
+    static Failure failure(String type, String message, boolean nonRetryable) {
         return Failure.newBuilder().setType(type).setMessage(message).setNonRetryable(nonRetryable).build();
     }
 

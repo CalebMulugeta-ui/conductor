@@ -3,6 +3,7 @@ package dev.conductor.core.state;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import dev.conductor.core.ActivityOptions;
 import dev.conductor.core.Failure;
 import dev.conductor.core.Payload;
 import dev.conductor.core.WorkflowStatus;
@@ -47,7 +48,7 @@ class WorkflowStateTest {
     }
 
     private static ActivityTaskScheduled activity(long activitySeq) {
-        return new ActivityTaskScheduled(activitySeq, "callLlm", "research", INPUT);
+        return new ActivityTaskScheduled(activitySeq, "callLlm", "research", INPUT, ActivityOptions.defaults());
     }
 
     @Nested

@@ -11,7 +11,8 @@ public record ConductorProperties(
         @DefaultValue Poll poll,
         @DefaultValue WorkflowTask workflowTask,
         @DefaultValue Reaper reaper,
-        @DefaultValue Timers timers) {
+        @DefaultValue Timers timers,
+        @DefaultValue Outbox outbox) {
 
     /** @param port 0 = pick a free port (tests) */
     public record Grpc(@DefaultValue("9090") int port, @DefaultValue("10s") Duration shutdownGracePeriod) {
@@ -39,5 +40,20 @@ public record ConductorProperties(
      *                 (a timer fires up to one interval late), which is fine at workflow time scales
      */
     public record Timers(@DefaultValue("1s") Duration interval, @DefaultValue("100") int batchSize) {
+    }
+
+    /**
+     * The transactional outbox and its Kafka relay (SPEC §4.4). Off by default so the engine runs without a
+     * broker; when off, transitions write no outbox rows (nothing would ever drain them).
+     *
+     * @param interval         how often an idle relay checks for new rows (bounds publish latency)
+     * @param batchSize        rows per Kafka round trip; a pass keeps going while batches come back full
+     * @param bootstrapServers Kafka brokers
+     */
+    public record Outbox(@DefaultValue("false") boolean enabled,
+                         @DefaultValue("200ms") Duration interval,
+                         @DefaultValue("500") int batchSize,
+                         @DefaultValue("conductor.workflow-events") String topic,
+                         @DefaultValue("localhost:9094") String bootstrapServers) {
     }
 }

@@ -1,0 +1,27 @@
+spring:
+  application:
+    name: conductor-server
+  threads:
+    virtual:
+      # Run request handling (and later long-polls) on virtual threads: blocking code, but a parked
+      # poll costs a few KB instead of a whole OS thread. See SPEC §3.3.
+      enabled: true
+  datasource:
+    # Defaults match deploy/docker-compose.yml. Host port 5433 avoids clashing with a locally
+    # installed Postgres on 5432. Override with env vars in other environments.
+    url: ${CONDUCTOR_DB_URL:jdbc:postgresql://localhost:5433/conductor}
+    username: ${CONDUCTOR_DB_USER:conductor}
+    password: ${CONDUCTOR_DB_PASSWORD:conductor}
+  flyway:
+    locations: classpath:db/migration
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      # Kubernetes-style liveness/readiness groups, used by the Helm chart in M8.
+      probes:
+        enabled: true

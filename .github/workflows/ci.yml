@@ -42,3 +42,49 @@ jobs:
             **/target/surefire-reports/
             **/target/failsafe-reports/
           retention-days: 7
+
+  python:
+    name: Python SDK (3.11)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Temurin JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: sdk-python/pyproject.toml
+
+      - name: Install the SDK
+        working-directory: sdk-python
+        run: python -m pip install -e ".[dev]"
+
+      - name: Unit tests
+        working-directory: sdk-python
+        run: python -m pytest -q tests/unit
+
+      # The integration tests need a real engine: build the jar and run it from the same compose file as
+      # local development. `clean` matters: an incremental build can leave a stale core jar inside the boot jar.
+      - name: Start the engine
+        run: |
+          ./mvnw -B -ntp clean package -DskipTests
+          docker compose -f deploy/docker-compose.yml --profile engine up -d --build --wait
+
+      - name: Integration tests (conformance, worker, demo)
+        working-directory: sdk-python
+        env:
+          CONDUCTOR_REQUIRE_ENGINE: '1'   # a missing engine fails the job instead of skipping every test
+        run: python -m pytest -q tests/integration
+
+      - name: Engine logs on failure
+        if: failure()
+        run: docker compose -f deploy/docker-compose.yml --profile engine logs engine

@@ -18,5 +18,14 @@
             <groupId>dev.conductor</groupId>
             <artifactId>conductor-proto</artifactId>
         </dependency>
+        <dependency>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-netty-shaded</artifactId>
+        </dependency>
+        <!-- Parses history event attributes (JSON). Version managed by Spring Boot's BOM. -->
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+        </dependency>
     </dependencies>
 </project>

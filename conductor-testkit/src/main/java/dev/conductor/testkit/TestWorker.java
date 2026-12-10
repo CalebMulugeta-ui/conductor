@@ -1,0 +1,213 @@
+package dev.conductor.testkit;
+
+import dev.conductor.proto.v1.Command;
+import dev.conductor.proto.v1.CompleteActivityTaskRequest;
+import dev.conductor.proto.v1.CompleteWorkflowCommand;
+import dev.conductor.proto.v1.CompleteWorkflowTaskRequest;
+import dev.conductor.proto.v1.FailActivityTaskRequest;
+import dev.conductor.proto.v1.FailWorkflowCommand;
+import dev.conductor.proto.v1.FailWorkflowTaskRequest;
+import dev.conductor.proto.v1.Failure;
+import dev.conductor.proto.v1.PollActivityTaskRequest;
+import dev.conductor.proto.v1.PollActivityTaskResponse;
+import dev.conductor.proto.v1.PollWorkflowTaskRequest;
+import dev.conductor.proto.v1.PollWorkflowTaskResponse;
+import dev.conductor.proto.v1.WorkerServiceGrpc;
+import io.grpc.ManagedChannel;
+import io.grpc.ManagedChannelBuilder;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * A minimal worker for tests: long-polls one task queue for workflow and activity tasks and runs the
+ * registered code. Each poller is a virtual thread.
+ */
+public final class TestWorker implements AutoCloseable {
+
+    private final ManagedChannel channel;
+    private final WorkerServiceGrpc.WorkerServiceBlockingStub stub;
+    private final String taskQueue;
+    private final String identity;
+    private final Map<String, WorkflowFunction> workflows = new ConcurrentHashMap<>();
+    private final Map<String, ActivityFunction> activities = new ConcurrentHashMap<>();
+    private final ExecutorService pollers = Executors.newVirtualThreadPerTaskExecutor();
+    private final Duration pollDeadline;
+    private volatile boolean running;
+
+    public TestWorker(String host, int port, String taskQueue) {
+        this(host, port, taskQueue, Duration.ofSeconds(60));
+    }
+
+    /** @param pollDeadline client-side deadline per poll; must exceed the server's long-poll timeout */
+    public TestWorker(String host, int port, String taskQueue, Duration pollDeadline) {
+        this.channel = ManagedChannelBuilder.forAddress(host, port).usePlaintext().build();
+        this.stub = WorkerServiceGrpc.newBlockingStub(channel);
+        this.taskQueue = taskQueue;
+        this.identity = "testkit-" + UUID.randomUUID().toString().substring(0, 8);
+        this.pollDeadline = pollDeadline;
+    }
+
+    public TestWorker registerWorkflow(String workflowType, WorkflowFunction function) {
+        workflows.put(workflowType, function);
+        return this;
+    }
+
+    public TestWorker registerActivity(String activityType, ActivityFunction function) {
+        activities.put(activityType, function);
+        return this;
+    }
+
+    public TestWorker start() {
+        return start(1, 2);
+    }
+
+    public TestWorker start(int workflowPollers, int activityPollers) {
+        running = true;
+        for (int i = 0; i < workflowPollers; i++) {
+            pollers.submit(this::workflowLoop);
+        }
+        for (int i = 0; i < activityPollers; i++) {
+            pollers.submit(this::activityLoop);
+        }
+        return this;
+    }
+
+    /** Stops polling and drops the connection immediately, like a crashed process would. */
+    @Override
+    public void close() {
+        running = false;
+        channel.shutdownNow();
+        pollers.shutdownNow();
+        try {
+            pollers.awaitTermination(10, TimeUnit.SECONDS);
+            channel.awaitTermination(10, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    // ---------- workflow tasks ----------
+
+    private void workflowLoop() {
+        while (running) {
+            try {
+                PollWorkflowTaskResponse task = stubWithDeadline().pollWorkflowTask(PollWorkflowTaskRequest.newBuilder()
+                        .setTaskQueue(taskQueue).setWorkerIdentity(identity).build());
+                if (!task.getTaskToken().isEmpty()) {
+                    handleWorkflowTask(task);
+                }
+            } catch (StatusRuntimeException e) {
+                if (!running) {
+                    return;
+                }
+                pauseAfterError(e);
+            }
+        }
+    }
+
+    private void handleWorkflowTask(PollWorkflowTaskResponse task) {
+        WorkflowFunction function = workflows.get(task.getWorkflowType());
+        if (function == null) {
+            stub.failWorkflowTask(FailWorkflowTaskRequest.newBuilder().setTaskToken(task.getTaskToken())
+                    .setFailure(failure("UnknownWorkflowType", task.getWorkflowType(), false)).build());
+            return;
+        }
+        WorkflowContext ctx = new WorkflowContext(task.getWorkflowId(), task.getHistoryList());
+        List<Command> commands = new ArrayList<>();
+        try {
+            String result = function.run(ctx, ctx.inputJson());
+            commands.addAll(ctx.commands());
+            CompleteWorkflowCommand.Builder complete = CompleteWorkflowCommand.newBuilder();
+            if (result != null) {
+                complete.setResult(WorkflowContext.payload(result));
+            }
+            commands.add(Command.newBuilder().setCompleteWorkflow(complete).build());
+        } catch (WorkflowBlocked blocked) {
+            commands.addAll(ctx.commands());
+        } catch (Exception e) {
+            commands.addAll(ctx.commands());
+            commands.add(Command.newBuilder().setFailWorkflow(FailWorkflowCommand.newBuilder()
+                    .setFailure(failure(e.getClass().getSimpleName(), String.valueOf(e.getMessage()), false))).build());
+        }
+        stub.completeWorkflowTask(CompleteWorkflowTaskRequest.newBuilder()
+                .setTaskToken(task.getTaskToken()).addAllCommands(commands).build());
+    }
+
+    // ---------- activity tasks ----------
+
+    private void activityLoop() {
+        while (running) {
+            try {
+                PollActivityTaskResponse task = stubWithDeadline().pollActivityTask(PollActivityTaskRequest.newBuilder()
+                        .setTaskQueue(taskQueue).setWorkerIdentity(identity).build());
+                if (!task.getTaskToken().isEmpty()) {
+                    handleActivityTask(task);
+                }
+            } catch (StatusRuntimeException e) {
+                if (!running) {
+                    return;
+                }
+                pauseAfterError(e);
+            }
+        }
+    }
+
+    private void handleActivityTask(PollActivityTaskResponse task) {
+        ActivityFunction function = activities.get(task.getActivityType());
+        String input = task.getInput().getData().isEmpty() ? null : task.getInput().getData().toString(StandardCharsets.UTF_8);
+        String details = task.getHeartbeatDetails().getData().isEmpty()
+                ? null : task.getHeartbeatDetails().getData().toString(StandardCharsets.UTF_8);
+        try {
+            if (function == null) {
+                throw new NonRetryableException("no activity registered for type " + task.getActivityType());
+            }
+            ActivityContext ctx = new ActivityContext(stub, task.getTaskToken(), task.getWorkflowId(),
+                    task.getAttempt(), task.getIdempotencyKey(), details);
+            String result = function.execute(ctx, input);
+            CompleteActivityTaskRequest.Builder complete = CompleteActivityTaskRequest.newBuilder()
+                    .setTaskToken(task.getTaskToken());
+            if (result != null) {
+                complete.setResult(WorkflowContext.payload(result));
+            }
+            stub.completeActivityTask(complete.build());
+        } catch (StatusRuntimeException e) {
+            if (e.getStatus().getCode() != Status.Code.FAILED_PRECONDITION) {
+                throw e; // lost lease (FAILED_PRECONDITION) is expected after a timeout; anything else isn't
+            }
+        } catch (Exception e) {
+            boolean nonRetryable = e instanceof NonRetryableException;
+            stub.failActivityTask(FailActivityTaskRequest.newBuilder().setTaskToken(task.getTaskToken())
+                    .setFailure(failure(e.getClass().getSimpleName(), String.valueOf(e.getMessage()), nonRetryable))
+                    .build());
+        }
+    }
+
+    // ---------- helpers ----------
+
+    private WorkerServiceGrpc.WorkerServiceBlockingStub stubWithDeadline() {
+        return stub.withDeadlineAfter(pollDeadline.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    private static Failure failure(String type, String message, boolean nonRetryable) {
+        return Failure.newBuilder().setType(type).setMessage(message).setNonRetryable(nonRetryable).build();
+    }
+
+    /** Library code (not a test), so a short pause before retrying a failed poll is fine. */
+    private static void pauseAfterError(StatusRuntimeException e) {
+        try {
+            Thread.sleep(100);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+    }
+}

@@ -1,0 +1,133 @@
+package dev.conductor.server.persistence;
+
+import dev.conductor.core.history.ActivityTaskScheduled;
+import dev.conductor.core.history.HistoryEvent;
+import dev.conductor.core.history.RecordedEvent;
+import dev.conductor.core.history.WorkflowTaskScheduled;
+import dev.conductor.core.state.WorkflowState;
+import dev.conductor.server.workflow.WorkflowNotFoundException;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.Function;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
+
+/**
+ * The append-only event log and the one primitive every workflow state change goes through.
+ *
+ * <p>{@link #transition} is "decide, then evolve" inside a single transaction:
+ * <ol>
+ *   <li>lock the workflow's execution row (serializes transitions per workflow),
+ *   <li>replay history into {@link WorkflowState},
+ *   <li>ask the decider which events should happen next,
+ *   <li>validate each by applying it to state (an illegal event throws, so the transaction rolls back),
+ *   <li>insert the events, materialize the tasks they imply, and update the projection.
+ * </ol>
+ * Either all of that commits or none of it does. Later milestones (task completion, timers, signals)
+ * are new deciders, not new persistence paths.
+ */
+@Repository
+public class EventStore {
+
+    private final JdbcClient jdbc;
+    private final EventCodec codec;
+    private final WorkflowExecutionRepository executions;
+    private final TaskRepository tasks;
+
+    public EventStore(JdbcClient jdbc, EventCodec codec, WorkflowExecutionRepository executions,
+                      TaskRepository tasks) {
+        this.jdbc = jdbc;
+        this.codec = codec;
+        this.executions = executions;
+        this.tasks = tasks;
+    }
+
+    public record TransitionResult(WorkflowState state, List<RecordedEvent> newEvents) {
+    }
+
+    @Transactional
+    public TransitionResult transition(String workflowId, Function<WorkflowState, List<HistoryEvent>> decider) {
+        if (!executions.lockForUpdate(workflowId)) {
+            throw new WorkflowNotFoundException(workflowId);
+        }
+        WorkflowState state = WorkflowState.replay(readHistory(workflowId));
+        List<RecordedEvent> appended = append(workflowId, state, decider.apply(state));
+        return new TransitionResult(state, appended);
+    }
+
+    /**
+     * Validates and appends events, mutating {@code state} to reflect them. The caller must already hold
+     * the execution row lock (or have just inserted the row) in the current transaction.
+     * {@code MANDATORY} makes calling this without a transaction an error instead of a silent
+     * statement-by-statement auto-commit that could persist half a transition.
+     */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public List<RecordedEvent> append(String workflowId, WorkflowState state, List<HistoryEvent> events) {
+        if (events.isEmpty()) {
+            return List.of();
+        }
+        // Database time, not JVM time: with several engine nodes, their clocks disagree; the DB's doesn't.
+        // now() is the transaction start time, so every event in one transition shares a timestamp.
+        Instant now = jdbc.sql("SELECT now()").query(OffsetDateTime.class).single().toInstant();
+
+        List<RecordedEvent> recorded = new ArrayList<>(events.size());
+        for (HistoryEvent event : events) {
+            RecordedEvent next = new RecordedEvent(state.lastSeq() + 1, now, event);
+            state.apply(next); // throws IllegalTransitionException -> whole transaction rolls back
+            recorded.add(next);
+        }
+
+        for (RecordedEvent event : recorded) {
+            insertEvent(workflowId, event);
+            materializeTask(workflowId, state, event, now);
+        }
+        executions.updateProjection(workflowId, state, now);
+        return recorded;
+    }
+
+    @Transactional(readOnly = true)
+    public List<RecordedEvent> readHistory(String workflowId) {
+        return jdbc.sql("""
+                        SELECT seq, event_type, attributes::text AS attributes, created_at
+                        FROM workflow_events WHERE workflow_id = ? ORDER BY seq
+                        """)
+                .param(workflowId)
+                .query((rs, n) -> new RecordedEvent(
+                        rs.getLong("seq"),
+                        SqlTime.instant(rs, "created_at"),
+                        codec.fromJson(rs.getString("event_type"), rs.getString("attributes"))))
+                .list();
+    }
+
+    private void insertEvent(String workflowId, RecordedEvent event) {
+        jdbc.sql("""
+                        INSERT INTO workflow_events (workflow_id, seq, event_type, attributes, created_at)
+                        VALUES (:id, :seq, :type, CAST(:attributes AS jsonb), :createdAt)
+                        """)
+                .param("id", workflowId)
+                .param("seq", event.seq())
+                .param("type", event.event().eventType())
+                .param("attributes", codec.toJson(event.event()))
+                .param("createdAt", event.recordedAt().atOffset(ZoneOffset.UTC))
+                .update();
+    }
+
+    /**
+     * Events that schedule work create the matching queue row in the same transaction. This is why the
+     * queue lives in Postgres: "event recorded" and "work enqueued" can never disagree (SPEC §4.2).
+     */
+    private void materializeTask(String workflowId, WorkflowState state, RecordedEvent event, Instant now) {
+        switch (event.event()) {
+            case WorkflowTaskScheduled e -> tasks.insertWorkflowTask(workflowId, state.taskQueue(), event.seq(), now);
+            case ActivityTaskScheduled e -> tasks.insertActivityTask(workflowId, event.seq(), e, now);
+            default -> {
+                // Other events update existing tasks (lease, complete, retry); that arrives in M2.
+            }
+        }
+    }
+}

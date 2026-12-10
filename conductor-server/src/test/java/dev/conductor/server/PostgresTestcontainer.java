@@ -9,9 +9,13 @@ import org.testcontainers.containers.PostgreSQLContainer;
  * Real Postgres for integration tests. Import with {@code @Import(PostgresTestcontainer.class)}.
  *
  * <p>{@code @ServiceConnection} makes Spring Boot point the DataSource and Flyway at this container
- * automatically, so there are no hand-copied JDBC URLs. Spring's test-context cache reuses one context
- * (and therefore one container) across all test classes with the same configuration, so we pay the
- * container startup cost once per JVM rather than once per class.
+ * automatically, so there are no hand-copied JDBC URLs.
+ *
+ * <p>The container is a JVM-wide singleton. Tests that customize beans (e.g. {@code @MockitoSpyBean})
+ * get their own Spring context, and without the singleton each such context would start its own
+ * container. {@code destroyMethod = ""} stops Spring from closing the shared container when one context
+ * shuts down; Testcontainers' Ryuk sidecar removes it when the JVM exits. Tests isolate their data with
+ * unique workflow IDs rather than truncating tables, so they can share the database safely.
  *
  * <p>Why not H2: the engine's correctness depends on Postgres-specific behavior (row locks,
  * FOR UPDATE SKIP LOCKED, jsonb). Testing against anything else would test the wrong database.
@@ -22,9 +26,11 @@ public class PostgresTestcontainer {
     /** Same major version as docker-compose and production, so tests and runtime match. */
     public static final String IMAGE = "postgres:17-alpine";
 
-    @Bean
+    private static final PostgreSQLContainer<?> CONTAINER = new PostgreSQLContainer<>(IMAGE);
+
+    @Bean(destroyMethod = "")
     @ServiceConnection
     PostgreSQLContainer<?> postgresContainer() {
-        return new PostgreSQLContainer<>(IMAGE);
+        return CONTAINER;
     }
 }

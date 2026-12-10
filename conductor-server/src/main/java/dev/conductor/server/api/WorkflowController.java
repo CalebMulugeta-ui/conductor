@@ -1,5 +1,7 @@
 package dev.conductor.server.api;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import dev.conductor.core.Payload;
 import dev.conductor.core.history.HistoryEvent;
 import dev.conductor.core.history.RecordedEvent;
 import dev.conductor.server.workflow.StartResult;
@@ -15,6 +17,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.support.ServletUriComponentsBuilder;
@@ -53,6 +56,20 @@ class WorkflowController {
     HistoryResponse history(@PathVariable String workflowId) {
         List<HistoryEventView> events = service.history(workflowId).stream().map(HistoryEventView::of).toList();
         return new HistoryResponse(workflowId, events);
+    }
+
+    /**
+     * Sends a signal (e.g. a human approval). The optional JSON body becomes the signal's payload.
+     * 202 Accepted: recorded; the workflow reacts asynchronously. 200 OK: a retry whose Idempotency-Key is
+     * already in history, so nothing new was recorded. Retrying a signal is therefore always safe.
+     */
+    @PostMapping("/{workflowId}/signals/{signalName}")
+    ResponseEntity<Void> signal(@PathVariable String workflowId, @PathVariable String signalName,
+                                @RequestHeader(name = "Idempotency-Key", required = false) String requestId,
+                                @RequestBody(required = false) JsonNode body) {
+        Payload payload = body == null || body.isNull() ? null : new Payload(body.toString());
+        boolean recorded = service.signal(workflowId, signalName, payload, requestId);
+        return recorded ? ResponseEntity.accepted().build() : ResponseEntity.ok().build();
     }
 
     record HistoryResponse(String workflowId, List<HistoryEventView> events) {

@@ -84,6 +84,21 @@
         </dependency>
     </dependencies>
 
+    <profiles>
+        <!-- VS Code's Java extension (Eclipse JDT/m2e under the hood) builds in the background. If it wrote
+             to target/ it would clobber classes mid-way through a command-line `mvnw verify`. m2e defines
+             the m2e.version property, so this profile is active only inside the IDE. -->
+        <profile>
+            <id>ide</id>
+            <activation>
+                <property><name>m2e.version</name></property>
+            </activation>
+            <build>
+                <directory>target-ide</directory>
+            </build>
+        </profile>
+    </profiles>
+
     <build>
         <plugins>
             <!-- Fail fast with a clear message on the wrong JDK/Maven instead of cryptic compile errors. -->

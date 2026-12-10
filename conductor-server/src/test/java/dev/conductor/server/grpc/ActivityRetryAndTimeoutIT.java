@@ -165,6 +165,31 @@ class ActivityRetryAndTimeoutIT extends WorkerProtocolSupport {
                     .isEqualTo(40);
         }
 
+        /**
+         * The zombie-worker scenario fencing exists for. Attempt 1's worker stalls, its lease expires and the
+         * SAME task row is re-leased to attempt 2. The task row's status is LEASED again, so only the lease
+         * token tells the two workers apart.
+         */
+        @Test
+        void zombieWorkerFromAnEarlierAttemptCannotCompleteTheRetry() {
+            String id = workflowWithOneActivity(ActivityOptions.newBuilder()
+                    .setStartToCloseTimeout(millis(300)).setRetryPolicy(retry(100, 3)).build());
+            PollActivityTaskResponse zombie = pollActivityTask();
+            PollActivityTaskResponse current = pollActivityTask(); // returns once attempt 1 timed out and retried
+            assertThat(current.getAttempt()).isEqualTo(2);
+
+            assertThatThrownBy(() -> stub().completeActivityTask(CompleteActivityTaskRequest.newBuilder()
+                    .setTaskToken(zombie.getTaskToken()).setResult(payload("\"stale\"")).build()))
+                    .isInstanceOfSatisfying(StatusRuntimeException.class,
+                            e -> assertThat(e.getStatus().getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION));
+
+            stub().completeActivityTask(CompleteActivityTaskRequest.newBuilder()
+                    .setTaskToken(current.getTaskToken()).setResult(payload("\"fresh\"")).build());
+            ActivityTaskCompleted completed = lastEvent(id, ActivityTaskCompleted.class);
+            assertThat(completed.attempt()).isEqualTo(2);
+            assertThat(completed.result().json()).isEqualTo("\"fresh\"");
+        }
+
         @Test
         void heartbeatAfterTheLeaseWasLostIsRejected() {
             String id = workflowWithOneActivity(ActivityOptions.newBuilder()

@@ -1,0 +1,79 @@
+{
+  "description": "Cross-language conformance (SPEC §7.4). The Java testkit (ConformanceIT) and the Python SDK (test_conformance.py) each implement the workflows below in their own idiom, run every scenario against a real engine, and must produce exactly the expected trace. The trace is the history with WorkflowTask* and WorkflowExecutionStarted events left out, one string per event: 'schedule:<type>', 'complete:<type>#<attempt>', 'fail:<type>#<attempt>:<failureType>', 'timer:<ISO duration>', 'fired', 'canceled', 'signal:<name>', 'completed', 'failed:<failureType>'.",
+
+  "workflows": {
+    "Pipeline": "fetch(input), then summarize(that result); returns the summary.",
+    "Approval": "waits for signal 'approve' for <input> seconds; on approval returns publish(payload), on timeout returns \"timed_out\".",
+    "Votes": "waits (no timeout) for two 'vote' signals; returns their payloads as a list.",
+    "Sleepy": "sleeps <input> seconds, then returns wake(input).",
+    "Order": "saga: reserve(input), charge(input), ship(input); each success registers release/refund; on any activity failure, compensates newest-first and fails with a non-retryable 'OrderFailed'."
+  },
+
+  "activityContract": "Every activity uses retry policy {initial 100ms, coefficient 2, max 3 attempts}. An activity with 'failAttempts': n raises a retryable error on attempts 1..n; one with 'nonRetryable': T raises a non-retryable error of type T; otherwise it returns {\"by\": <activity type>, \"from\": <its input>}.",
+
+  "signalTiming": "'beforeWorker': sent after the workflow starts but before any worker polls, so it is buffered. 'afterTimerStarted': sent once TimerStarted is in history, so the workflow is already waiting.",
+
+  "scenarios": [
+    {
+      "name": "pipeline passes each result to the next step",
+      "workflow": "Pipeline",
+      "input": "ada",
+      "trace": ["schedule:fetch", "complete:fetch#1", "schedule:summarize", "complete:summarize#1", "completed"],
+      "result": {"by": "summarize", "from": {"by": "fetch", "from": "ada"}}
+    },
+    {
+      "name": "engine retries a flaky activity and records only the final attempt",
+      "workflow": "Pipeline",
+      "input": "ada",
+      "activities": {"fetch": {"failAttempts": 2}},
+      "trace": ["schedule:fetch", "complete:fetch#3", "schedule:summarize", "complete:summarize#1", "completed"],
+      "result": {"by": "summarize", "from": {"by": "fetch", "from": "ada"}}
+    },
+    {
+      "name": "a signal that wins against its timeout cancels the timer in the same task that schedules the next step",
+      "workflow": "Approval",
+      "input": 3600,
+      "signals": [{"name": "approve", "payload": "dana", "when": "afterTimerStarted"}],
+      "trace": ["timer:PT1H", "signal:approve", "canceled", "schedule:publish", "complete:publish#1", "completed"],
+      "result": {"by": "publish", "from": "dana"}
+    },
+    {
+      "name": "a timeout with no signal fires the timer",
+      "workflow": "Approval",
+      "input": 1,
+      "trace": ["timer:PT1S", "fired", "completed"],
+      "result": "timed_out"
+    },
+    {
+      "name": "signals sent before the workflow asks are buffered in order",
+      "workflow": "Votes",
+      "signals": [
+        {"name": "vote", "payload": "yes", "when": "beforeWorker"},
+        {"name": "vote", "payload": "no", "when": "beforeWorker"}
+      ],
+      "trace": ["signal:vote", "signal:vote", "completed"],
+      "result": ["yes", "no"]
+    },
+    {
+      "name": "a durable sleep is a timer",
+      "workflow": "Sleepy",
+      "input": 1,
+      "trace": ["timer:PT1S", "fired", "schedule:wake", "complete:wake#1", "completed"],
+      "result": {"by": "wake", "from": 1}
+    },
+    {
+      "name": "a failed saga compensates newest-first and fails with an explicit type",
+      "workflow": "Order",
+      "input": "order-7",
+      "activities": {"ship": {"nonRetryable": "OutOfStock"}},
+      "trace": [
+        "schedule:reserve", "complete:reserve#1",
+        "schedule:charge", "complete:charge#1",
+        "schedule:ship", "fail:ship#1:OutOfStock",
+        "schedule:refund", "complete:refund#1",
+        "schedule:release", "complete:release#1",
+        "failed:OrderFailed"
+      ]
+    }
+  ]
+}

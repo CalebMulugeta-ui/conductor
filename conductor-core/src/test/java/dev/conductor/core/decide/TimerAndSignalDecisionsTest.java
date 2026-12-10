@@ -200,6 +200,20 @@ class TimerAndSignalDecisionsTest {
     }
 
     @Test
+    void retryOfASignalThatWasDeliveredBeforeTheWorkflowClosedIsStillADuplicateNotAnError() {
+        // The first request was recorded and the workflow then finished; the client, which never saw the
+        // response, retries. Answering 409 would report a failure for a signal that was delivered.
+        WorkflowState state = stateOf(new WorkflowExecutionStarted("W", "q", null),
+                new SignalReceived("approve", YES, "req-1"),
+                new WorkflowTaskScheduled(), new WorkflowTaskStarted(3, "w"),
+                new WorkflowTaskCompleted(3, 4), new WorkflowExecutionCompleted(null));
+
+        assertThat(WorkflowDecisions.signal(state, "approve", YES, "req-1")).isEmpty();
+        assertThatThrownBy(() -> WorkflowDecisions.signal(state, "approve", YES, "req-2"))
+                .isInstanceOf(WorkflowClosedException.class);
+    }
+
+    @Test
     void signalToAClosedWorkflowIsRejected() {
         WorkflowState state = stateOf(new WorkflowExecutionStarted("W", "q", null),
                 new WorkflowTaskScheduled(), new WorkflowTaskStarted(2, "w"),

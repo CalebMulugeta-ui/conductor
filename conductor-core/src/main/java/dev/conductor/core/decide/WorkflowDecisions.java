@@ -88,15 +88,18 @@ public final class WorkflowDecisions {
 
     /**
      * Records an external signal. A retried request with the same {@code requestId} records nothing (the
-     * first delivery already happened). Signals to a closed workflow are an error the caller sees (409).
+     * first delivery already happened), even if the workflow has closed since. Any other signal to a closed
+     * workflow is an error the caller sees (409).
      */
     public static List<HistoryEvent> signal(WorkflowState state, String signalName, Payload payload,
                                             String requestId) {
-        if (state.isClosed()) {
-            throw new WorkflowClosedException(state.status());
-        }
+        // Duplicate first: a retry of a signal that was delivered before the workflow closed succeeded, and
+        // must not be reported as a 409.
         if (requestId != null && state.hasSignalRequestId(requestId)) {
             return List.of();
+        }
+        if (state.isClosed()) {
+            throw new WorkflowClosedException(state.status());
         }
         return wake(state, new SignalReceived(signalName, payload, requestId));
     }

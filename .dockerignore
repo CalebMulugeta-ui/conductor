@@ -1,0 +1,6 @@
+# Send only what images need: the build context is the repo root.
+**
+!conductor-server/target/conductor-server-*.jar
+!sdk-python/pyproject.toml
+!sdk-python/src/**
+!sdk-python/examples/**

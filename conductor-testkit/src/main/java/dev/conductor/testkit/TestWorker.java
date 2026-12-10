@@ -22,12 +22,17 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 /**
  * A minimal worker for tests: long-polls one task queue for workflow and activity tasks and runs the
  * registered code. Each poller is a virtual thread.
  */
 public final class TestWorker implements AutoCloseable {
+
+    /** How long to keep retrying a Complete/Fail report while the engine is unreachable. */
+    private static final Duration REPORT_RETRY_WINDOW = Duration.ofSeconds(30);
+    private static final Duration REPORT_DEADLINE = Duration.ofSeconds(10);
 
     private final ManagedChannel channel;
     private final WorkerServiceGrpc.WorkerServiceBlockingStub stub;
@@ -127,18 +132,18 @@ public final class TestWorker implements AutoCloseable {
         maybeCrash(new FaultSite(FaultPoint.WORKFLOW_TASK_RECEIVED, task.getWorkflowId(), null, 0));
         WorkflowFunction function = workflows.get(task.getWorkflowType());
         if (function == null) {
-            stub.failWorkflowTask(FailWorkflowTaskRequest.newBuilder().setTaskToken(task.getTaskToken())
-                    .setFailure(failure("UnknownWorkflowType", task.getWorkflowType(), false)).build());
+            report(s -> s.failWorkflowTask(FailWorkflowTaskRequest.newBuilder().setTaskToken(task.getTaskToken())
+                    .setFailure(failure("UnknownWorkflowType", task.getWorkflowType(), false)).build()));
             return;
         }
         WorkflowTaskResult result = WorkflowReplayer.replay(function, task.getWorkflowId(), task.getHistoryList());
         if (result.failure() != null) {
-            stub.failWorkflowTask(FailWorkflowTaskRequest.newBuilder().setTaskToken(task.getTaskToken())
-                    .setFailure(result.failure()).build());
+            report(s -> s.failWorkflowTask(FailWorkflowTaskRequest.newBuilder().setTaskToken(task.getTaskToken())
+                    .setFailure(result.failure()).build()));
             return;
         }
-        stub.completeWorkflowTask(CompleteWorkflowTaskRequest.newBuilder()
-                .setTaskToken(task.getTaskToken()).addAllCommands(result.commands()).build());
+        report(s -> s.completeWorkflowTask(CompleteWorkflowTaskRequest.newBuilder()
+                .setTaskToken(task.getTaskToken()).addAllCommands(result.commands()).build()));
     }
 
     // ---------- activity tasks ----------
@@ -181,16 +186,22 @@ public final class TestWorker implements AutoCloseable {
             if (result != null) {
                 complete.setResult(WorkflowContext.payload(result));
             }
-            stub.completeActivityTask(complete.build());
+            report(s -> s.completeActivityTask(complete.build()));
         } catch (StatusRuntimeException e) {
             if (e.getStatus().getCode() != Status.Code.FAILED_PRECONDITION) {
                 throw e; // lost lease (FAILED_PRECONDITION) is expected after a timeout; anything else isn't
             }
         } catch (Exception e) {
             boolean nonRetryable = e instanceof NonRetryableException;
-            stub.failActivityTask(FailActivityTaskRequest.newBuilder().setTaskToken(task.getTaskToken())
-                    .setFailure(failure(e.getClass().getSimpleName(), String.valueOf(e.getMessage()), nonRetryable))
-                    .build());
+            try {
+                report(s -> s.failActivityTask(FailActivityTaskRequest.newBuilder().setTaskToken(task.getTaskToken())
+                        .setFailure(failure(e.getClass().getSimpleName(), String.valueOf(e.getMessage()), nonRetryable))
+                        .build()));
+            } catch (StatusRuntimeException reportError) {
+                if (reportError.getStatus().getCode() != Status.Code.FAILED_PRECONDITION) {
+                    throw reportError;
+                }
+            }
         }
     }
 
@@ -198,6 +209,25 @@ public final class TestWorker implements AutoCloseable {
 
     private WorkerServiceGrpc.WorkerServiceBlockingStub stubWithDeadline() {
         return stub.withDeadlineAfter(pollDeadline.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * Sends a Complete/Fail report, retrying while the engine is UNAVAILABLE (e.g. restarting). Retrying
+     * is safe because reports are fenced: if an earlier try committed before the connection dropped, the
+     * retry is rejected with FAILED_PRECONDITION instead of being applied twice.
+     */
+    private <T> T report(Function<WorkerServiceGrpc.WorkerServiceBlockingStub, T> call) {
+        long giveUpAt = System.nanoTime() + REPORT_RETRY_WINDOW.toNanos();
+        while (true) {
+            try {
+                return call.apply(stub.withDeadlineAfter(REPORT_DEADLINE.toMillis(), TimeUnit.MILLISECONDS));
+            } catch (StatusRuntimeException e) {
+                if (e.getStatus().getCode() != Status.Code.UNAVAILABLE || !running || System.nanoTime() > giveUpAt) {
+                    throw e;
+                }
+                pauseAfterError(e);
+            }
+        }
     }
 
     static Failure failure(String type, String message, boolean nonRetryable) {

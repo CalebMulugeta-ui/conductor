@@ -2,12 +2,9 @@ package dev.conductor.server.worker;
 
 import dev.conductor.server.config.ConductorProperties;
 import dev.conductor.server.persistence.TaskRepository;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
+import dev.conductor.server.scan.BackgroundScanner;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.context.SmartLifecycle;
 import org.springframework.stereotype.Component;
 
 /**
@@ -19,21 +16,22 @@ import org.springframework.stereotype.Component;
  * lease token, so if two nodes pick the same task, the second finds nothing to do.
  */
 @Component
-public class LeaseReaper implements SmartLifecycle {
+public class LeaseReaper extends BackgroundScanner {
 
     private static final Logger log = LoggerFactory.getLogger(LeaseReaper.class);
 
     private final TaskRepository tasks;
     private final WorkerTaskService service;
     private final ConductorProperties properties;
-    private ScheduledExecutorService scheduler;
 
     public LeaseReaper(TaskRepository tasks, WorkerTaskService service, ConductorProperties properties) {
+        super("lease-reaper", properties.reaper().interval());
         this.tasks = tasks;
         this.service = service;
         this.properties = properties;
     }
 
+    @Override
     public void runOnce() {
         int batch = properties.reaper().batchSize();
         for (TaskRepository.ExpiredLease expired : tasks.findExpiredLeases(batch)) {
@@ -50,38 +48,5 @@ public class LeaseReaper implements SmartLifecycle {
                 log.warn("Failed to time out overdue task {} of {}", overdue.taskId(), overdue.workflowId(), e);
             }
         }
-    }
-
-    @Override
-    public void start() {
-        long intervalMs = properties.reaper().interval().toMillis();
-        scheduler = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().name("lease-reaper").daemon().factory());
-        scheduler.scheduleWithFixedDelay(this::runSafely, intervalMs, intervalMs, TimeUnit.MILLISECONDS);
-    }
-
-    private void runSafely() {
-        try {
-            runOnce();
-        } catch (RuntimeException e) {
-            // Never let an exception kill the scheduled task (that would silently stop all timeouts).
-            log.warn("Lease reaper pass failed", e);
-        }
-    }
-
-    @Override
-    public void stop() {
-        if (scheduler != null) {
-            scheduler.shutdownNow();
-            try {
-                scheduler.awaitTermination(5, TimeUnit.SECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        }
-    }
-
-    @Override
-    public boolean isRunning() {
-        return scheduler != null && !scheduler.isShutdown();
     }
 }

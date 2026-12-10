@@ -120,8 +120,13 @@ class WorkflowTaskProtocolIT extends WorkerProtocolSupport {
         assertThat(latencyMs).isLessThan(400);
     }
 
+    /**
+     * A timed-out workflow task is rescheduled as a NEW task row, so the stale token points at a row that is
+     * already COMPLETED. (Same-row re-leasing, where the lease token itself is the fence, is covered by
+     * ActivityRetryAndTimeoutIT.zombieWorkerFromAnEarlierAttemptCannotCompleteTheRetry.)
+     */
     @Test
-    void completionWithAStaleLeaseTokenIsRejected() {
+    void completionOfATimedOutWorkflowTaskIsRejected() {
         String id = startWorkflow();
         ByteString staleToken = pollWorkflowTask().getTaskToken();
 

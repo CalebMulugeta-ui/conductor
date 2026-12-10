@@ -26,7 +26,7 @@ final class EngineClient {
     void startWorkflow(String workflowId, String workflowType, String taskQueue, String inputJson) {
         String body = "{\"workflowId\":\"" + workflowId + "\",\"workflowType\":\"" + workflowType
                 + "\",\"taskQueue\":\"" + taskQueue + "\",\"input\":" + inputJson + "}";
-        await().atMost(Duration.ofSeconds(90)).pollInterval(Duration.ofMillis(100)).until(() -> {
+        await().atMost(Duration.ofSeconds(90)).pollDelay(Duration.ZERO).pollInterval(Duration.ofMillis(100)).until(() -> {
             try {
                 HttpResponse<String> response = HTTP.send(HttpRequest.newBuilder(engine.api("/workflows"))
                         .timeout(Duration.ofSeconds(5))

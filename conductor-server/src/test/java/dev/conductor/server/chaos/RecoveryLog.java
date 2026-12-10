@@ -27,7 +27,7 @@ final class RecoveryLog {
      * @param resumeLag readiness UP until the first new history event for the test's workflows
      */
     static synchronized void record(String scenario, Duration startup, Duration resumeLag) {
-        log.info("RECOVERY [{}] engine startup {} ms, ready → workflows progressing {} ms, total {} ms",
+        log.info("RECOVERY [{}] engine startup {} ms, ready -> workflows progressing {} ms, total {} ms",
                 scenario, startup.toMillis(), resumeLag.toMillis(), startup.plus(resumeLag).toMillis());
         try {
             if (!Files.exists(FILE)) {

@@ -12,6 +12,7 @@ import dev.conductor.core.history.WorkflowExecutionFailed;
 import dev.conductor.core.history.WorkflowTaskScheduled;
 import dev.conductor.core.state.WorkflowState;
 import dev.conductor.server.config.ConductorProperties;
+import dev.conductor.server.outbox.OutboxRepository;
 import dev.conductor.server.persistence.TaskRow.TaskKind;
 import dev.conductor.server.worker.TaskNotifier;
 import dev.conductor.server.workflow.WorkflowNotFoundException;
@@ -37,7 +38,8 @@ import org.springframework.transaction.annotation.Transactional;
  *   <li>replay history into {@link WorkflowState},
  *   <li>ask the decider which events should happen next,
  *   <li>validate each by applying it to state (an illegal event throws, so the transaction rolls back),
- *   <li>insert the events, materialize the tasks they imply, and update the projection.
+ *   <li>insert the events (and, with the outbox on, their outbox rows), materialize the tasks they imply,
+ *       and update the projection.
  * </ol>
  * Either all of that commits or none of it does. Later milestones (task completion, timers, signals)
  * are new deciders, not new persistence paths.
@@ -51,18 +53,22 @@ public class EventStore {
     private final TaskRepository tasks;
     private final TimerRepository timers;
     private final TaskNotifier notifier;
+    private final OutboxRepository outbox;
+    private final boolean outboxEnabled;
     private final RetryPolicy workflowTaskRetry;
     private final DoubleSupplier jitter;
 
     public EventStore(JdbcClient jdbc, EventCodec codec, WorkflowExecutionRepository executions,
                       TaskRepository tasks, TimerRepository timers, TaskNotifier notifier,
-                      ConductorProperties properties, DoubleSupplier retryJitter) {
+                      OutboxRepository outbox, ConductorProperties properties, DoubleSupplier retryJitter) {
         this.jdbc = jdbc;
         this.codec = codec;
         this.executions = executions;
         this.tasks = tasks;
         this.timers = timers;
         this.notifier = notifier;
+        this.outbox = outbox;
+        this.outboxEnabled = properties.outbox().enabled();
         ConductorProperties.WorkflowTask wt = properties.workflowTask();
         // Workflow tasks that keep failing (e.g. a bug in workflow code) back off instead of hot-looping.
         this.workflowTaskRetry = new RetryPolicy(wt.retryInitialInterval(), 2.0, wt.retryMaximumInterval(), 0, null);
@@ -124,6 +130,10 @@ public class EventStore {
 
         for (RecordedEvent event : recorded) {
             insertEvent(workflowId, event);
+            if (outboxEnabled) {
+                // Same transaction as the event: it is published if and only if it committed (SPEC §4.4).
+                outbox.insert(workflowId, event.seq());
+            }
             materialize(workflowId, state, event, now);
         }
         executions.updateProjection(workflowId, state, now);

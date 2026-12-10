@@ -231,7 +231,7 @@ event_outbox (
 | `POST` | `/workflows` | Body `{workflowId?, workflowType, taskQueue, input}`. Returns `201` with the execution. **Idempotent:** if `workflowId` already exists with the same type and queue, it returns `200` with the existing execution, so clients can safely retry a start after a network timeout. The same id with a different type or queue is `409`. |
 | `GET` | `/workflows/{id}` | Status, result/failure and timestamps. `404` if unknown. |
 | `GET` | `/workflows/{id}/history` | Full event list (debugging, demo, tests). |
-| `POST` | `/workflows/{id}/signals/{name}` | M4. Optional JSON body = payload. Appends `SignalReceived` and wakes the workflow. `202` when recorded. **Idempotent with an `Idempotency-Key` header:** a retry whose key is already in history records nothing and returns `200`. `409` if the workflow is closed, `404` if unknown. |
+| `POST` | `/workflows/{id}/signals/{name}` | M4. Optional JSON body = payload. Appends `SignalReceived` and wakes the workflow. `202` when recorded. **Idempotent with an `Idempotency-Key` header:** a retry whose key is already in history records nothing and returns `200`, even if the workflow has closed since. Otherwise `409` if the workflow is closed, `404` if unknown. |
 | `POST` | `/workflows/{id}/cancel` | M4 stretch, not built yet. |
 
 Errors use RFC 9457 `application/problem+json` (Spring's `ProblemDetail`).

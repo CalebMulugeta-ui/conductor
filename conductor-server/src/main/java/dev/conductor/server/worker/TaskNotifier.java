@@ -22,8 +22,9 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
  *   <li><b>Version counter.</b> A poller reads the version before checking the DB and only waits if it is
  *       unchanged, so a signal that lands between "DB said empty" and "start waiting" is not missed.
  * </ul>
- * Signals are node-local. Work created on other nodes is found by the periodic re-check (M6 may add
- * Postgres LISTEN/NOTIFY to make that instant too).
+ * Signals are node-local. Work committed through other nodes arrives via Postgres LISTEN/NOTIFY
+ * ({@link TaskWakeupListener} calls {@link #notifyNow}); the periodic re-check covers any NOTIFY that is
+ * missed, e.g. while the listener reconnects.
  *
  * <p>Uses ReentrantLock/Condition, not synchronized/wait: on JDK 21 a virtual thread blocked inside
  * synchronized pins its carrier thread.
@@ -93,8 +94,14 @@ public class TaskNotifier {
         return shuttingDown;
     }
 
-    private void notifyNow(TaskKind kind, String queue) {
+    /** Signals waiters right away. For work already committed, e.g. announced by another node. */
+    public void notifyNow(TaskKind kind, String queue) {
         wake(signal(kind, queue));
+    }
+
+    /** Wakes every waiting poll to re-check, e.g. after a gap in which cross-node wake-ups may have been lost. */
+    public void wakeAll() {
+        signals.values().forEach(this::wake);
     }
 
     private void wake(QueueSignal s) {

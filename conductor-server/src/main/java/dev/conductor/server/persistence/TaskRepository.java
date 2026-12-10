@@ -75,6 +75,23 @@ public class TaskRepository {
                 .update();
     }
 
+    /** Postgres channel on which engine nodes announce new tasks to each other ({@code TaskWakeupListener}). */
+    public static final String WAKEUP_CHANNEL = "conductor_tasks";
+
+    /**
+     * Tells every engine node's listener that this transaction created work on a queue. NOTIFY is
+     * transactional: Postgres delivers it only if and when the transaction commits, so no node is woken to
+     * look for a row it can't see yet (the same guarantee as TaskNotifier's after-commit hook). Identical
+     * notifications within one transaction are delivered once.
+     */
+    public void notifyOtherNodes(TaskKind kind, String taskQueue) {
+        jdbc.sql("SELECT pg_notify(?, ?)")
+                .param(WAKEUP_CHANNEL)
+                .param(kind.name() + "/" + taskQueue)
+                .query((rs, n) -> n) // pg_notify returns void; read and discard the one row
+                .list();
+    }
+
     // ---------- polling ----------
 
     /**

@@ -5,7 +5,7 @@ package dev.conductor.core.command;
  * a workflow task; the engine validates them and turns each into a history event.
  * Commands are requests ("schedule this"); events are facts ("this was scheduled").
  */
-public sealed interface Command permits ScheduleActivity, CompleteWorkflow, FailWorkflow {
+public sealed interface Command permits ScheduleActivity, StartTimer, CancelTimer, CompleteWorkflow, FailWorkflow {
 
     /** Terminal commands close the workflow; nothing may follow them. */
     default boolean isTerminal() {

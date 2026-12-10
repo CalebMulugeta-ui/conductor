@@ -43,6 +43,23 @@ curl -X POST http://localhost:8080/api/v1/workflows/<id>/signals/approve `
      -H "Content-Type: application/json" -H "Idempotency-Key: approval-1" -d '{"approver":"dana"}'
 ```
 
+## Python SDK and demo
+
+Workflows in Python are plain `async` code; the SDK replays them deterministically from history
+([sdk-python/README.md](sdk-python/README.md)). The demo is an AI research agent: an LLM drafts a report,
+a human approves it with a signal, then it is published. Hard-kill the worker mid-draft or while it waits for
+approval and it resumes without redoing finished work
+([examples/research_agent](sdk-python/examples/research_agent/README.md)). It uses a mock LLM by default;
+the real Claude API is opt-in.
+
+```powershell
+.\mvnw.cmd clean package -DskipTests
+docker compose -f deploy/docker-compose.yml --profile engine up -d --build --wait   # engine on :8080 / :9090
+cd sdk-python; .\.venv\Scripts\Activate.ps1
+pytest                                    # unit + integration (conformance, worker, demo kill tests)
+python -m examples.research_agent         # the demo worker; see its README for the curl steps
+```
+
 ## Project layout
 | Path | Contents |
 |---|---|
@@ -50,6 +67,8 @@ curl -X POST http://localhost:8080/api/v1/workflows/<id>/signals/approve `
 | `conductor-proto/` | gRPC/protobuf worker protocol |
 | `conductor-server/` | Spring Boot engine: REST API, gRPC service, persistence |
 | `conductor-testkit/` | Java test worker for integration and chaos tests |
+| `sdk-python/` | Python SDK, research-agent demo |
+| `conformance/` | Scenarios both SDKs must replay to identical histories |
 | `deploy/` | Docker Compose, (later) Helm and Terraform |
 | `docs/learning/` | Per-milestone design notes |
 
@@ -59,7 +78,7 @@ curl -X POST http://localhost:8080/api/v1/workflows/<id>/signals/approve `
 - [x] M2: gRPC worker protocol, leases, retries, timeouts
 - [x] M3: Crash recovery and fault-injection tests
 - [x] M4: Sagas, durable timers, signals
-- [ ] M5: Python SDK and AI research-agent demo
+- [x] M5: Python SDK and AI research-agent demo
 - [ ] M6: Multi-node scaling and Kafka event stream
 - [ ] M7: Observability
 - [ ] M8: Docker, Helm, Terraform

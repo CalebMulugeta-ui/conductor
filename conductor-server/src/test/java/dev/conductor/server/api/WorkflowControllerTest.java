@@ -83,7 +83,9 @@ class WorkflowControllerTest {
                         {"taskQueue":"research"}
                         """))
                 .andExpect(status().isBadRequest())
-                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON));
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.errors.workflowType").exists())
+                .andExpect(jsonPath("$.errors.taskQueue").doesNotExist());
         verifyNoInteractions(service);
     }
 

@@ -2,6 +2,7 @@ package dev.conductor.core.history;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import dev.conductor.core.ActivityOptions;
 import dev.conductor.core.Failure;
 import dev.conductor.core.Payload;
 import org.junit.jupiter.api.Test;
@@ -23,7 +24,7 @@ class HistoryEventValidationTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new ActivityTaskCompleted(-1, null, 1))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new ActivityTaskScheduled(0, "a", "q", null))
+        assertThatThrownBy(() -> new ActivityTaskScheduled(0, "a", "q", null, ActivityOptions.defaults()))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 

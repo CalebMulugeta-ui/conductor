@@ -49,6 +49,9 @@ public final class WorkflowState {
     private final Set<Long> usedActivitySeqs = new HashSet<>();
     /** True while we are inside the run of command events that follows a WorkflowTaskCompleted. */
     private boolean inCommandBatch;
+    /** An outcome arrived while a workflow task was started, so that worker replayed stale history. */
+    private boolean eventsUnseenByWorkflowTask;
+    private int consecutiveWorkflowTaskFailures;
 
     private WorkflowState() {
     }
@@ -104,6 +107,7 @@ public final class WorkflowState {
                             + workflowTask.scheduledSeq() + ")");
                 }
                 workflowTask = new WorkflowTaskState(seq, null);
+                eventsUnseenByWorkflowTask = false; // the next worker reads the whole history
             }
             case WorkflowTaskStarted e -> {
                 if (workflowTask != null && workflowTask.isStarted()) {
@@ -118,14 +122,17 @@ public final class WorkflowState {
             case WorkflowTaskCompleted e -> {
                 requireStartedWorkflowTask(e.scheduledSeq(), e.startedSeq());
                 workflowTask = null;
+                consecutiveWorkflowTaskFailures = 0;
             }
             case WorkflowTaskFailed e -> {
                 requireStartedWorkflowTask(e.scheduledSeq(), e.startedSeq());
                 workflowTask = null;
+                consecutiveWorkflowTaskFailures++;
             }
             case WorkflowTaskTimedOut e -> {
                 requireStartedWorkflowTask(e.scheduledSeq(), e.startedSeq());
                 workflowTask = null;
+                consecutiveWorkflowTaskFailures++;
             }
             case ActivityTaskScheduled e -> {
                 if (usedActivitySeqs.contains(e.activitySeq())) {
@@ -166,6 +173,9 @@ public final class WorkflowState {
     private void closeActivity(long scheduledSeq) {
         if (openActivities.remove(scheduledSeq) == null) {
             throw illegal("no open activity scheduled at seq " + scheduledSeq);
+        }
+        if (workflowTask != null && workflowTask.isStarted()) {
+            eventsUnseenByWorkflowTask = true;
         }
     }
 
@@ -213,6 +223,20 @@ public final class WorkflowState {
 
     public Optional<WorkflowTaskState> workflowTask() {
         return Optional.ofNullable(workflowTask);
+    }
+
+    /**
+     * True if an activity outcome was recorded while the current workflow task was already started. That
+     * worker is replaying a history that doesn't include it, so a follow-up workflow task is needed after
+     * it completes (SPEC §6.2).
+     */
+    public boolean hasEventsUnseenByWorkflowTask() {
+        return eventsUnseenByWorkflowTask;
+    }
+
+    /** Workflow-task failures/timeouts since the last successful completion; drives retry backoff. */
+    public int consecutiveWorkflowTaskFailures() {
+        return consecutiveWorkflowTaskFailures;
     }
 
     /** Open activities keyed by the seq of their ActivityTaskScheduled event, in scheduling order. */

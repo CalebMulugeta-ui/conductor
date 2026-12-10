@@ -5,8 +5,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.conductor.core.ActivityOptions;
 import dev.conductor.core.Failure;
 import dev.conductor.core.Payload;
+import dev.conductor.core.RetryPolicy;
 import dev.conductor.core.history.ActivityTaskCompleted;
 import dev.conductor.core.history.ActivityTaskFailed;
 import dev.conductor.core.history.ActivityTaskScheduled;
@@ -21,7 +23,7 @@ import dev.conductor.core.history.WorkflowTaskFailed;
 import dev.conductor.core.history.WorkflowTaskScheduled;
 import dev.conductor.core.history.WorkflowTaskStarted;
 import dev.conductor.core.history.WorkflowTaskTimedOut;
-import dev.conductor.server.json.ConductorJacksonModule;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -33,8 +35,11 @@ class EventCodecTest {
     private static final Payload INPUT = new Payload("{\"topic\":\"agents\",\"depth\":2}");
     private static final Failure FAILURE = new Failure("TimeoutError", "LLM took too long");
 
-    private final ObjectMapper mapper = new ObjectMapper().registerModule(new ConductorJacksonModule());
-    private final EventCodec codec = new EventCodec(mapper);
+    private final ObjectMapper mapper = new ObjectMapper();
+    private final EventCodec codec = new EventCodec();
+    private static final ActivityOptions OPTIONS = new ActivityOptions(Duration.ofSeconds(30),
+            Duration.ofSeconds(5), Duration.ofMinutes(10),
+            new RetryPolicy(Duration.ofMillis(200), 1.5, Duration.ofSeconds(20), 4, List.of("BadInput")));
 
     /** One sample of every event type. {@link #samplesCoverEveryEventType} keeps this list complete. */
     static List<HistoryEvent> samples() {
@@ -46,7 +51,8 @@ class EventCodecTest {
                 new WorkflowTaskCompleted(2, 3),
                 new WorkflowTaskFailed(2, 3, FAILURE),
                 new WorkflowTaskTimedOut(2, 3),
-                new ActivityTaskScheduled(1, "callLlm", "q", INPUT),
+                new ActivityTaskScheduled(1, "callLlm", "q", INPUT, OPTIONS),
+                new ActivityTaskScheduled(2, "callLlm", "q", null, ActivityOptions.defaults()),
                 new ActivityTaskCompleted(5, new Payload("[1,2,3]"), 2),
                 new ActivityTaskFailed(5, FAILURE, 3),
                 new ActivityTaskTimedOut(5, TimeoutType.HEARTBEAT),
@@ -80,10 +86,20 @@ class EventCodecTest {
 
     @Test
     void derivedPropertiesAreNotSerialized() throws Exception {
-        JsonNode node = mapper.readTree(codec.toJson(new ActivityTaskScheduled(1, "callLlm", "q", INPUT)));
+        JsonNode node = mapper.readTree(codec.toJson(new ActivityTaskScheduled(1, "callLlm", "q", INPUT, OPTIONS)));
 
         assertThat(node.has("commandEvent")).isFalse();
         assertThat(node.has("eventType")).isFalse();
+    }
+
+    @Test
+    void durationsAreStoredAsIso8601() throws Exception {
+        JsonNode options = mapper.readTree(codec.toJson(new ActivityTaskScheduled(1, "a", "q", null, OPTIONS)))
+                .get("options");
+
+        assertThat(options.get("startToCloseTimeout").asText()).isEqualTo("PT30S");
+        assertThat(options.get("retryPolicy").get("initialInterval").asText()).isEqualTo("PT0.2S");
+        assertThat(options.has("initialLease")).isFalse();
     }
 
     @Test

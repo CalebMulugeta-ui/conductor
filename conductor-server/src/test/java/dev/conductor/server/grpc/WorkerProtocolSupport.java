@@ -32,14 +32,15 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.simple.JdbcClient;
 
 /**
  * Shared setup for worker-protocol tests: one Spring context with short timeouts, a real gRPC channel,
- * and a fresh task queue per test so tests never see each other's tasks.
+ * a real HTTP port (for signals), and a fresh task queue per test so tests never see each other's tasks.
  */
-@SpringBootTest(properties = {
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "conductor.poll.long-poll-timeout=3s",
         "conductor.poll.recheck-interval=1s",
         "conductor.workflow-task.timeout=1s",
@@ -60,6 +61,9 @@ abstract class WorkerProtocolSupport {
 
     @Autowired
     JdbcClient jdbc;
+
+    @Autowired
+    TestRestTemplate http;
 
     ManagedChannel channel;
     String queue;

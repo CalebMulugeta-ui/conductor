@@ -2,7 +2,7 @@
 import asyncio
 from datetime import timedelta
 
-from conductor import ActivityError, workflow
+from conductor import ActivityError, NonRetryableError, workflow
 from conductor._replay import run_workflow_task
 
 from history import History, describe
@@ -82,6 +82,16 @@ def test_an_exception_in_workflow_code_fails_the_workflow_not_the_task():
             raise ValueError("bad input")
 
     assert replay(Broken, History().start()) == ["fail ValueError: bad input"]
+
+
+def test_a_non_retryable_error_raised_by_workflow_code_fails_the_workflow_with_its_own_type():
+    # A class name is language-specific; an explicit type is the portable contract (the Java testkit agrees).
+    @workflow.defn
+    class Rejecting:
+        async def run(self, _):
+            raise NonRetryableError("OrderFailed", "out of stock")
+
+    assert replay(Rejecting, History().start()) == ["fail OrderFailed: out of stock"]
 
 
 def test_run_may_take_no_argument_and_info_and_now_are_deterministic():

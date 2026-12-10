@@ -31,7 +31,8 @@ final class WorkflowReplayer {
                 terminal = null; // waiting on an activity: send only the new commands (maybe none)
             } catch (Exception e) {
                 terminal = Command.newBuilder().setFailWorkflow(FailWorkflowCommand.newBuilder()
-                        .setFailure(TestWorker.failure(e.getClass().getSimpleName(),
+                        .setFailure(TestWorker.failure(
+                                e instanceof NonRetryableException n ? n.failureType() : e.getClass().getSimpleName(),
                                 String.valueOf(e.getMessage()), false))).build();
             }
             // However the run ended, it must have reached every step history already recorded.

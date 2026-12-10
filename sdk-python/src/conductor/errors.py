@@ -13,7 +13,8 @@ class ActivityError(Exception):
 class NonRetryableError(Exception):
     """Raise from an activity to fail it permanently, skipping the retry policy (e.g. invalid input).
 
-    ``type`` is what the workflow sees as ``ActivityError.type``.
+    ``type`` is what the workflow sees as ``ActivityError.type``. Raised from workflow code, it fails the
+    workflow with that type instead of the class name, which is the portable choice across SDKs.
     """
 
     def __init__(self, type: str, message: str = ""):

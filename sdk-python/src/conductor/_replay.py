@@ -27,7 +27,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from conductor._converter import to_payload
-from conductor.errors import ActivityError, NonDeterminismError, WorkflowUsageError
+from conductor.errors import ActivityError, NonDeterminismError, NonRetryableError, WorkflowUsageError
 from conductor.v1 import worker_service_pb2 as pb
 
 _COMMAND_EVENTS = {"ActivityTaskScheduled", "TimerStarted", "TimerCanceled",
@@ -310,7 +310,9 @@ def _terminal_command(root: WorkflowFuture) -> pb.Command:
     if root.exception is None:
         return pb.Command(complete_workflow=pb.CompleteWorkflowCommand(result=to_payload(root.result)))
     e = root.exception
-    return pb.Command(fail_workflow=pb.FailWorkflowCommand(failure=_failure(type(e).__name__, str(e))))
+    # An explicit type is portable across SDKs; a class name is not.
+    failure_type = e.type if isinstance(e, NonRetryableError) else type(e).__name__
+    return pb.Command(fail_workflow=pb.FailWorkflowCommand(failure=_failure(failure_type, str(e))))
 
 
 def _require_same_commands(produced: list[pb.Command], history: list[pb.HistoryEvent], completed_index: int) -> None:

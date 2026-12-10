@@ -22,6 +22,10 @@ public sealed interface HistoryEvent permits
         ActivityTaskCompleted,
         ActivityTaskFailed,
         ActivityTaskTimedOut,
+        TimerStarted,
+        TimerFired,
+        TimerCanceled,
+        SignalReceived,
         WorkflowExecutionCompleted,
         WorkflowExecutionFailed {
 

@@ -55,6 +55,7 @@ public class EventStore {
     private final TaskNotifier notifier;
     private final OutboxRepository outbox;
     private final boolean outboxEnabled;
+    private final boolean notifyOtherNodes;
     private final RetryPolicy workflowTaskRetry;
     private final DoubleSupplier jitter;
 
@@ -69,6 +70,7 @@ public class EventStore {
         this.notifier = notifier;
         this.outbox = outbox;
         this.outboxEnabled = properties.outbox().enabled();
+        this.notifyOtherNodes = properties.poll().listenNotify();
         ConductorProperties.WorkflowTask wt = properties.workflowTask();
         // Workflow tasks that keep failing (e.g. a bug in workflow code) back off instead of hot-looping.
         this.workflowTaskRetry = new RetryPolicy(wt.retryInitialInterval(), 2.0, wt.retryMaximumInterval(), 0, null);
@@ -168,6 +170,18 @@ public class EventStore {
     }
 
     /**
+     * Wakes long-polls waiting for this queue once the transaction commits: on this node directly, and on
+     * every other node through a Postgres NOTIFY (also delivered only on commit). This node hears its own
+     * NOTIFY too; the extra wake-up costs one empty re-check.
+     */
+    private void wakePollers(TaskKind kind, String taskQueue) {
+        notifier.notifyAfterCommit(kind, taskQueue);
+        if (notifyOtherNodes) {
+            tasks.notifyOtherNodes(kind, taskQueue);
+        }
+    }
+
+    /**
      * Events that schedule work create the matching queue or timer row in the same transaction. This is why
      * the queue lives in Postgres: "event recorded" and "work enqueued" can never disagree (SPEC §4.2).
      * Leasing, completing and retrying existing task rows happens in WorkerTaskService, under the same lock.
@@ -180,11 +194,11 @@ public class EventStore {
                         ? now
                         : now.plus(workflowTaskRetry.delayAfter(failures, jitter.getAsDouble()));
                 tasks.insertWorkflowTask(workflowId, state.taskQueue(), event.seq(), visibleAt);
-                notifier.notifyAfterCommit(TaskKind.WORKFLOW, state.taskQueue());
+                wakePollers(TaskKind.WORKFLOW, state.taskQueue());
             }
             case ActivityTaskScheduled e -> {
                 tasks.insertActivityTask(workflowId, event.seq(), e, now);
-                notifier.notifyAfterCommit(TaskKind.ACTIVITY, e.taskQueue());
+                wakePollers(TaskKind.ACTIVITY, e.taskQueue());
             }
             case TimerStarted e -> timers.insert(workflowId, e.timerSeq(), event.seq(), now.plus(e.duration()));
             case TimerFired e -> timers.markFired(workflowId, e.timerSeq());

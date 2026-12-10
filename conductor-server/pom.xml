@@ -54,10 +54,10 @@
             <groupId>org.flywaydb</groupId>
             <artifactId>flyway-database-postgresql</artifactId>
         </dependency>
+        <!-- Compile scope (not runtime): the LISTEN/NOTIFY listener uses the driver's PGConnection API. -->
         <dependency>
             <groupId>org.postgresql</groupId>
             <artifactId>postgresql</artifactId>
-            <scope>runtime</scope>
         </dependency>
         <!-- Outbox relay → Kafka (M6). The plain producer, not spring-kafka: one producer with explicit
              delivery settings (acks=all, idempotence) doesn't need a framework around it. Version from Boot. -->

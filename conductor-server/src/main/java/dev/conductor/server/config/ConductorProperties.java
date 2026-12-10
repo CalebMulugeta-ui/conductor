@@ -21,9 +21,13 @@ public record ConductorProperties(
     /**
      * @param longPollTimeout how long a poll waits for work before returning empty
      * @param recheckInterval how often a waiting poll re-checks the DB even without a wake-up signal
-     *                        (catches retries becoming visible and tasks created by other engine nodes)
+     *                        (catches retries becoming visible, and work from other nodes if a NOTIFY is missed)
+     * @param listenNotify    wake polls on this node when another node commits new work, via Postgres
+     *                        LISTEN/NOTIFY; without it, cross-node work waits for the next recheck
      */
-    public record Poll(@DefaultValue("30s") Duration longPollTimeout, @DefaultValue("1s") Duration recheckInterval) {
+    public record Poll(@DefaultValue("30s") Duration longPollTimeout,
+                       @DefaultValue("1s") Duration recheckInterval,
+                       @DefaultValue("true") boolean listenNotify) {
     }
 
     /** @param timeout how long a worker may hold a workflow task before it is presumed dead */

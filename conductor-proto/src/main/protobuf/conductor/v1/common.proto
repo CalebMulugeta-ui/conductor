@@ -1,0 +1,15 @@
+syntax = "proto3";
+
+// Versioned package: breaking changes go in conductor.v2, so old workers keep working during upgrades.
+package conductor.v1;
+
+option java_multiple_files = true;
+option java_package = "dev.conductor.proto.v1";
+
+// An opaque, self-describing value passed between client, engine and workers (workflow input,
+// activity results, signal payloads). The engine never interprets `data`; `encoding` tells the SDK
+// how to decode it. Default is "json/plain", which keeps Python/Java interop trivial.
+message Payload {
+  bytes data = 1;
+  string encoding = 2;
+}

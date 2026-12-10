@@ -121,7 +121,7 @@ class WorkflowReplayerTest {
         assertThat(result.commands()).as("nothing is sent: the task fails instead").isEmpty();
         assertThat(result.failure().getType()).isEqualTo("NonDeterminismError");
         assertThat(result.failure().getMessage())
-                .contains("activitySeq 1").contains("'charge'").contains("'refund'");
+                .contains("seq 1").contains("'charge'").contains("'refund'");
     }
 
     @Test
@@ -133,7 +133,7 @@ class WorkflowReplayerTest {
 
         assertThat(result.commands()).isEmpty();
         assertThat(result.failure().getType()).isEqualTo("NonDeterminismError");
-        assertThat(result.failure().getMessage()).contains("activitySeq 2").contains("'ship'");
+        assertThat(result.failure().getMessage()).contains("seq 2").contains("'ship'");
     }
 
     @Test

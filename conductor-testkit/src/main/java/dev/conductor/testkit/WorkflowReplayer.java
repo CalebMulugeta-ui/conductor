@@ -34,8 +34,8 @@ final class WorkflowReplayer {
                         .setFailure(TestWorker.failure(e.getClass().getSimpleName(),
                                 String.valueOf(e.getMessage()), false))).build();
             }
-            // However the run ended, it must have reached every activity history already recorded.
-            ctx.requireAllRecordedActivitiesReached();
+            // However the run ended, it must have reached every step history already recorded.
+            ctx.requireAllRecordedStepsReached();
             List<Command> commands = new ArrayList<>(ctx.commands());
             if (terminal != null) {
                 commands.add(terminal);

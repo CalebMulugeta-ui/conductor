@@ -1,16 +1,21 @@
 package dev.conductor.server.persistence;
 
+import dev.conductor.core.RetryPolicy;
 import dev.conductor.core.history.ActivityTaskScheduled;
 import dev.conductor.core.history.HistoryEvent;
 import dev.conductor.core.history.RecordedEvent;
 import dev.conductor.core.history.WorkflowTaskScheduled;
 import dev.conductor.core.state.WorkflowState;
+import dev.conductor.server.config.ConductorProperties;
+import dev.conductor.server.persistence.TaskRow.TaskKind;
+import dev.conductor.server.worker.TaskNotifier;
 import dev.conductor.server.workflow.WorkflowNotFoundException;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.DoubleSupplier;
 import java.util.function.Function;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
@@ -38,13 +43,22 @@ public class EventStore {
     private final EventCodec codec;
     private final WorkflowExecutionRepository executions;
     private final TaskRepository tasks;
+    private final TaskNotifier notifier;
+    private final RetryPolicy workflowTaskRetry;
+    private final DoubleSupplier jitter;
 
     public EventStore(JdbcClient jdbc, EventCodec codec, WorkflowExecutionRepository executions,
-                      TaskRepository tasks) {
+                      TaskRepository tasks, TaskNotifier notifier, ConductorProperties properties,
+                      DoubleSupplier retryJitter) {
         this.jdbc = jdbc;
         this.codec = codec;
         this.executions = executions;
         this.tasks = tasks;
+        this.notifier = notifier;
+        ConductorProperties.WorkflowTask wt = properties.workflowTask();
+        // Workflow tasks that keep failing (e.g. a bug in workflow code) back off instead of hot-looping.
+        this.workflowTaskRetry = new RetryPolicy(wt.retryInitialInterval(), 2.0, wt.retryMaximumInterval(), 0, null);
+        this.jitter = retryJitter;
     }
 
     public record TransitionResult(WorkflowState state, List<RecordedEvent> newEvents) {
@@ -120,13 +134,24 @@ public class EventStore {
     /**
      * Events that schedule work create the matching queue row in the same transaction. This is why the
      * queue lives in Postgres: "event recorded" and "work enqueued" can never disagree (SPEC §4.2).
+     * Leasing, completing and retrying existing task rows happens in WorkerTaskService, under the same lock.
      */
     private void materializeTask(String workflowId, WorkflowState state, RecordedEvent event, Instant now) {
         switch (event.event()) {
-            case WorkflowTaskScheduled e -> tasks.insertWorkflowTask(workflowId, state.taskQueue(), event.seq(), now);
-            case ActivityTaskScheduled e -> tasks.insertActivityTask(workflowId, event.seq(), e, now);
+            case WorkflowTaskScheduled e -> {
+                int failures = state.consecutiveWorkflowTaskFailures();
+                Instant visibleAt = failures == 0
+                        ? now
+                        : now.plus(workflowTaskRetry.delayAfter(failures, jitter.getAsDouble()));
+                tasks.insertWorkflowTask(workflowId, state.taskQueue(), event.seq(), visibleAt);
+                notifier.notifyAfterCommit(TaskKind.WORKFLOW, state.taskQueue());
+            }
+            case ActivityTaskScheduled e -> {
+                tasks.insertActivityTask(workflowId, event.seq(), e, now);
+                notifier.notifyAfterCommit(TaskKind.ACTIVITY, e.taskQueue());
+            }
             default -> {
-                // Other events update existing tasks (lease, complete, retry); that arrives in M2.
+                // Other events don't create tasks.
             }
         }
     }

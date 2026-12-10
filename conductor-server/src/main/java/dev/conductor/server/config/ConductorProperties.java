@@ -1,0 +1,35 @@
+package dev.conductor.server.config;
+
+import java.time.Duration;
+import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.DefaultValue;
+
+/** Engine settings under {@code conductor.*}. Tests shrink the timeouts to keep time-based tests fast. */
+@ConfigurationProperties("conductor")
+public record ConductorProperties(
+        @DefaultValue Grpc grpc,
+        @DefaultValue Poll poll,
+        @DefaultValue WorkflowTask workflowTask,
+        @DefaultValue Reaper reaper) {
+
+    /** @param port 0 = pick a free port (tests) */
+    public record Grpc(@DefaultValue("9090") int port, @DefaultValue("10s") Duration shutdownGracePeriod) {
+    }
+
+    /**
+     * @param longPollTimeout how long a poll waits for work before returning empty
+     * @param recheckInterval how often a waiting poll re-checks the DB even without a wake-up signal
+     *                        (catches retries becoming visible and tasks created by other engine nodes)
+     */
+    public record Poll(@DefaultValue("30s") Duration longPollTimeout, @DefaultValue("1s") Duration recheckInterval) {
+    }
+
+    /** @param timeout how long a worker may hold a workflow task before it is presumed dead */
+    public record WorkflowTask(@DefaultValue("10s") Duration timeout,
+                               @DefaultValue("1s") Duration retryInitialInterval,
+                               @DefaultValue("60s") Duration retryMaximumInterval) {
+    }
+
+    public record Reaper(@DefaultValue("1s") Duration interval, @DefaultValue("100") int batchSize) {
+    }
+}

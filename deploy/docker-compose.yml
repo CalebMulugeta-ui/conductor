@@ -23,5 +23,34 @@ services:
       timeout: 3s
       retries: 15
 
+  # The engine itself, for the Python SDK's integration tests and the demo. Opt-in, because Java tests
+  # start their own engine and Postgres with Testcontainers:
+  #   ./mvnw clean package -DskipTests   (clean: an incremental build can leave a stale core jar inside the boot jar)
+  #   docker compose -f deploy/docker-compose.yml --profile engine up -d --build --wait
+  engine:
+    profiles: ["engine"]
+    build:
+      context: ..
+      dockerfile: deploy/engine.Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      CONDUCTOR_DB_URL: jdbc:postgresql://postgres:5432/conductor
+      # Shorter than production defaults so local crash/restart demos recover in seconds.
+      CONDUCTOR_WORKFLOWTASK_TIMEOUT: 5s
+      CONDUCTOR_REAPER_INTERVAL: 500ms
+      CONDUCTOR_TIMERS_INTERVAL: 200ms
+      JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=75
+    mem_limit: 768m
+    ports:
+      - "${CONDUCTOR_HTTP_PORT:-8080}:8080"   # REST API (clients, signals)
+      - "${CONDUCTOR_GRPC_PORT:-9090}:9090"   # worker protocol
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8080/actuator/health/readiness"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
 volumes:
   pgdata:

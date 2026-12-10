@@ -10,7 +10,7 @@
 - Crash recovery via deterministic replay, verified by fault-injection tests
 - Sagas with compensation, durable timers, human-approval signals
 - Python SDK with `@workflow` / `@activity` decorators
-- Horizontally scalable engine nodes, Kafka event stream
+- Horizontally scalable engine nodes (they coordinate only through Postgres), Kafka event stream via a transactional outbox
 - OpenTelemetry tracing, Prometheus metrics, Grafana dashboards
 - Helm chart and Terraform for AWS (EKS + RDS)
 
@@ -22,7 +22,7 @@ See [SPEC.md](SPEC.md) for the full design: components, data model, protocols an
 Prerequisites: Java 21, Docker. Maven comes from the included wrapper.
 
 ```powershell
-# Start Postgres (listens on host port 5433)
+# Start Postgres (host port 5433) and Kafka (host port 9094)
 docker compose -f deploy/docker-compose.yml up -d --wait
 
 # Build and run all tests (integration tests use Testcontainers, so Docker must be running)
@@ -41,6 +41,18 @@ Send a signal to a running workflow (e.g. a human approval). The `Idempotency-Ke
 ```powershell
 curl -X POST http://localhost:8080/api/v1/workflows/<id>/signals/approve `
      -H "Content-Type: application/json" -H "Idempotency-Key: approval-1" -d '{"approver":"dana"}'
+```
+
+## Multiple engine nodes and the Kafka event stream
+
+Engine nodes are stateless: run as many as you like against one Postgres. `MultiNodeIT` runs three engine JVMs and checks that no activity is dispatched twice, and that SIGKILLing one node mid-flight loses nothing. Postgres `LISTEN/NOTIFY` wakes a waiting poll on any node when work commits on another: cross-node dispatch p50 is 12.5 ms vs 989.9 ms with the 1 s re-check alone, measured on one dev machine ([docs/benchmarks.md](docs/benchmarks.md)).
+
+Every history event is published to the Kafka topic `conductor.workflow-events` through a transactional outbox: committed events are never lost, rolled-back ones never appear, and each workflow's events arrive in order (keyed by workflow id). Delivery is at-least-once, so deduplicate on `(workflowId, seq)`. Design: [SPEC.md §4.4](SPEC.md).
+
+Compose starts Kafka next to Postgres. The containerized engine (`--profile engine`, see below) runs the outbox relay; a locally run engine does not unless you set `conductor.outbox.enabled=true`. Watch the stream:
+```powershell
+docker compose -f deploy/docker-compose.yml exec kafka /opt/kafka/bin/kafka-console-consumer.sh `
+  --bootstrap-server localhost:9092 --topic conductor.workflow-events --from-beginning --property print.key=true
 ```
 
 ## Python SDK and demo
@@ -79,7 +91,7 @@ python -m examples.research_agent         # the demo worker; see its README for 
 - [x] M3: Crash recovery and fault-injection tests
 - [x] M4: Sagas, durable timers, signals
 - [x] M5: Python SDK and AI research-agent demo
-- [ ] M6: Multi-node scaling and Kafka event stream
+- [x] M6: Multi-node scaling and Kafka event stream
 - [ ] M7: Observability
 - [ ] M8: Docker, Helm, Terraform
 - [ ] M9: Load testing and benchmarks

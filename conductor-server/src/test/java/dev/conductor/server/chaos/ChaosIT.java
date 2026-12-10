@@ -5,13 +5,16 @@ import static org.awaitility.Awaitility.await;
 
 import dev.conductor.core.check.HistoryInvariants;
 import dev.conductor.core.history.RecordedEvent;
+import dev.conductor.core.history.TimerFired;
 import dev.conductor.core.history.WorkflowExecutionCompleted;
 import dev.conductor.core.history.WorkflowTaskTimedOut;
 import dev.conductor.proto.v1.ActivityOptions;
 import dev.conductor.server.PostgresTestcontainer;
+import dev.conductor.server.ReplayCheck;
 import dev.conductor.testkit.FaultInjector;
 import dev.conductor.testkit.FaultPoint;
 import dev.conductor.testkit.TestWorker;
+import dev.conductor.testkit.WorkflowFunction;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.EnumMap;
@@ -33,7 +36,8 @@ import org.slf4j.LoggerFactory;
 
 /**
  * The M3 chaos test: hundreds of workflows while workers die at random protocol points and the engine
- * process is SIGKILLed and restarted. Every workflow must complete exactly once with a valid history.
+ * process is SIGKILLed and restarted. Every workflow must complete exactly once with a valid history,
+ * fire its durable timer (M4) exactly once, and replay deterministically.
  *
  * <p>The random seed is logged; with {@code -Dchaos.seed=...} the same fault decisions repeat (thread
  * timing still varies, so a rerun is similar, not identical).
@@ -47,6 +51,14 @@ class ChaosIT {
     private static final double CRASH_PROBABILITY = 0.03;
     private static final int ENGINE_RESTARTS = 3;
     private static final ActivityOptions ACTIVITY = ChaosSettings.activity(Duration.ofSeconds(2));
+    /** Activities at seqs 1, 3, 4 and a durable timer at seq 2, which must also survive every crash. */
+    private static final WorkflowFunction ORDER = (ctx, input) -> {
+        String reserved = ctx.executeActivity("reserve", input, ACTIVITY);
+        ctx.sleep(Duration.ofMillis(200));
+        String charged = ctx.executeActivity("charge", reserved, ACTIVITY);
+        return ctx.executeActivity("confirm", charged, ACTIVITY);
+    };
+    private static final int[] ACTIVITY_SEQS = {1, 3, 4};
 
     private final long seed = Long.getLong("chaos.seed", System.nanoTime());
     private final Random random = new Random(seed);
@@ -115,11 +127,7 @@ class ChaosIT {
         };
         return new TestWorker("localhost", engine.grpcPort(), queue)
                 .withFaultInjector(faults)
-                .registerWorkflow("Order", (ctx, input) -> {
-                    String reserved = ctx.executeActivity("reserve", input, ACTIVITY);
-                    String charged = ctx.executeActivity("charge", reserved, ACTIVITY);
-                    return ctx.executeActivity("confirm", charged, ACTIVITY);
-                })
+                .registerWorkflow("Order", ORDER)
                 .registerActivity("reserve", (ctx, input) -> sideEffect(ctx.idempotencyKey(), "{\"r\":" + input + "}"))
                 .registerActivity("charge", (ctx, input) -> sideEffect(ctx.idempotencyKey(), "{\"c\":" + input + "}"))
                 .registerActivity("confirm", (ctx, input) -> sideEffect(ctx.idempotencyKey(), "{\"f\":" + input + "}"))
@@ -183,6 +191,9 @@ class ChaosIT {
             }
             assertThat(history).map(RecordedEvent::event).filteredOn(WorkflowExecutionCompleted.class::isInstance)
                     .as("completions of " + id).hasSize(1);
+            assertThat(history).map(RecordedEvent::event).filteredOn(TimerFired.class::isInstance)
+                    .as("timer firings of " + id).hasSize(1);
+            assertThat(ReplayCheck.mismatches(ORDER, id, history)).as("replay of " + id).isEmpty();
             String input = id.split("-")[1];
             assertThat(db.result(id)).as("result of " + id)
                     .isEqualToIgnoringWhitespace("{\"f\":{\"c\":{\"r\":" + input + "}}}");
@@ -196,7 +207,7 @@ class ChaosIT {
     private void assertSideEffectsAreAtLeastOnceButDeduplicated() {
         List<String> expectedKeys = new ArrayList<>();
         for (String id : ids) {
-            for (int seq = 1; seq <= 3; seq++) {
+            for (int seq : ACTIVITY_SEQS) {
                 expectedKeys.add(id + "/" + seq);
             }
         }

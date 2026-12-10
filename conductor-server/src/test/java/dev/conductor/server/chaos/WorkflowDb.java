@@ -51,6 +51,11 @@ final class WorkflowDb {
                 .param(workflowIds.toArray(String[]::new)).query(Long.class).single();
     }
 
+    /** Outbox rows not yet published (all workflows). */
+    long outboxBacklog() {
+        return jdbc.sql("SELECT count(*) FROM event_outbox").query(Long.class).single();
+    }
+
     List<RecordedEvent> history(String workflowId) {
         return jdbc.sql("""
                         SELECT seq, event_type, attributes::text AS attributes, created_at

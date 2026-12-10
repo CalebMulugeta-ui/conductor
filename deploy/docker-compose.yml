@@ -1,0 +1,27 @@
+# Local development dependencies. Start with:
+#   docker compose -f deploy/docker-compose.yml up -d
+# Later milestones add Kafka (M6) and the observability stack (M7) here.
+name: conductor
+
+services:
+  postgres:
+    image: postgres:17-alpine          # same major version as Testcontainers and production (RDS)
+    environment:
+      POSTGRES_DB: conductor
+      POSTGRES_USER: conductor
+      POSTGRES_PASSWORD: conductor     # local-only credentials; real deployments inject secrets
+    ports:
+      # Host 5433 -> container 5432, so a natively installed Postgres on 5432 doesn't conflict.
+      - "${CONDUCTOR_DB_PORT:-5433}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data  # named volume: data survives `docker compose down`
+    healthcheck:
+      # Lets dependents (and `docker compose up --wait`) wait for "accepting connections",
+      # not just "container started".
+      test: ["CMD-SHELL", "pg_isready -U conductor -d conductor"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  pgdata:

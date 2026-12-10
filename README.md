@@ -35,7 +35,13 @@ curl http://localhost:8080/actuator/health
 
 On macOS/Linux, use `./mvnw` instead of `.\mvnw.cmd`.
 
-`verify` includes the fault-injection suite. The chaos test runs 200 workflows while workers crash at random protocol points and the engine process is killed three times, and takes about a minute. Tune it with `-Dchaos.workflows=N` and replay a run's fault decisions with the `-Dchaos.seed=...` value it logs. Engine recovery times are written to `conductor-server/target/recovery-times.csv`.
+`verify` includes the fault-injection suite. The chaos test runs 200 workflows (each with activities and a durable timer) while workers crash at random protocol points and the engine process is killed three times, and takes under a minute. Tune it with `-Dchaos.workflows=N` and replay a run's fault decisions with the `-Dchaos.seed=...` value it logs. Engine recovery times are written to `conductor-server/target/recovery-times.csv`.
+
+Send a signal to a running workflow (e.g. a human approval). The `Idempotency-Key` header makes retries safe: a repeat returns `200` and records nothing.
+```powershell
+curl -X POST http://localhost:8080/api/v1/workflows/<id>/signals/approve `
+     -H "Content-Type: application/json" -H "Idempotency-Key: approval-1" -d '{"approver":"dana"}'
+```
 
 ## Project layout
 | Path | Contents |
@@ -52,7 +58,7 @@ On macOS/Linux, use `./mvnw` instead of `.\mvnw.cmd`.
 - [x] M1: Event-sourced persistence and REST API
 - [x] M2: gRPC worker protocol, leases, retries, timeouts
 - [x] M3: Crash recovery and fault-injection tests
-- [ ] M4: Sagas, durable timers, signals
+- [x] M4: Sagas, durable timers, signals
 - [ ] M5: Python SDK and AI research-agent demo
 - [ ] M6: Multi-node scaling and Kafka event stream
 - [ ] M7: Observability

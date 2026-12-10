@@ -1,6 +1,6 @@
 package dev.conductor.core;
 
-/** Lifecycle status of a workflow execution. CANCELED arrives with cancellation in M4. */
+/** Lifecycle status of a workflow execution. CANCELED will arrive with workflow cancellation (not built yet). */
 public enum WorkflowStatus {
     RUNNING,
     COMPLETED,

@@ -58,6 +58,22 @@ class WorkflowServiceIT {
         assertThat(pendingWorkflowTasks(id)).isEqualTo(1);
     }
 
+    /**
+     * This context runs no outbox relay (the default), yet its events still go into the outbox. If the write
+     * depended on a per-node setting, a node configured differently (say, an old pod during a rolling deploy
+     * that enables the outbox) would commit events that are silently never published. The setting only
+     * decides whether a node runs the relay.
+     */
+    @Test
+    void eventsAreWrittenToTheOutboxEvenOnANodeThatRunsNoRelay() {
+        String id = newId();
+
+        service.start(request(id));
+
+        assertThat(jdbc.sql("SELECT seq FROM event_outbox WHERE workflow_id = ? ORDER BY id")
+                .param(id).query(Long.class).list()).containsExactly(1L, 2L);
+    }
+
     @Test
     void startGeneratesAnIdWhenNoneIsGiven() {
         StartResult result = service.start(request(null));

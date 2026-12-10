@@ -47,9 +47,11 @@ public record ConductorProperties(
     }
 
     /**
-     * The transactional outbox and its Kafka relay (SPEC §4.4). Off by default so the engine runs without a
-     * broker; when off, transitions write no outbox rows (nothing would ever drain them).
+     * The Kafka relay for the transactional outbox (SPEC §4.4). Transitions always write outbox rows; this
+     * only decides whether this node runs a relay to publish them. Off by default so the engine runs without
+     * a broker. If no node runs a relay, the backlog just grows (until one does, or forever).
      *
+     * @param enabled          run the outbox relay on this node (needs Kafka)
      * @param interval         how often an idle relay checks for new rows (bounds publish latency)
      * @param batchSize        rows per Kafka round trip; a pass keeps going while batches come back full
      * @param bootstrapServers Kafka brokers

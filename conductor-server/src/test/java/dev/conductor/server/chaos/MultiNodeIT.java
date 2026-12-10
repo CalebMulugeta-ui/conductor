@@ -191,13 +191,18 @@ class MultiNodeIT {
         ids.forEach(id -> histories.put(id, db.history(id)));
         long committed = histories.values().stream().mapToLong(List::size).sum();
         try (EventStream stream = new EventStream(KafkaTestcontainer.bootstrapServers(), topic)) {
+            // The topic also carries events of other tests' workflows (the outbox backlog they left), so count
+            // only ours.
+            Set<String> ours = Set.copyOf(ids);
             List<EventStream.Received> received = stream.readUntil(all -> all.stream()
+                    .filter(r -> ours.contains(r.workflowId()))
                     .map(r -> r.workflowId() + "#" + r.seq()).distinct().count() >= committed, Duration.ofSeconds(60));
 
             for (String id : ids) {
                 List<EventStream.Received> mine = received.stream().filter(r -> r.workflowId().equals(id)).toList();
                 List<String> firstArrivals = mine.stream().map(r -> r.seq() + ":" + r.eventType()).distinct().toList();
-                assertThat(firstArrivals).as("every event of %s, deduplicated, in seq order", id)
+                assertThat(firstArrivals).as("every event of %s, deduplicated, in seq order (outbox backlog %d, %d records received)",
+                                id, db.outboxBacklog(), received.size())
                         .containsExactlyElementsOf(histories.get(id).stream()
                                 .map(e -> e.seq() + ":" + e.event().eventType()).toList());
                 assertThat(mine.stream().map(EventStream.Received::partition).distinct()).as("one partition for " + id)

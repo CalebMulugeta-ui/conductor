@@ -16,6 +16,7 @@ import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.StringDeserializer;
+import org.awaitility.core.ConditionTimeoutException;
 
 /**
  * Reads the workflow-events topic from the beginning, the way a downstream consumer would: every partition,
@@ -46,14 +47,21 @@ final class EventStream implements AutoCloseable {
         consumer.seekToBeginning(partitions);
     }
 
-    /** Keeps consuming until {@code done} holds for everything received so far. */
+    /**
+     * Keeps consuming until {@code done} holds for everything received so far, or the timeout passes.
+     * Returns what arrived either way, so the caller's assertions can say exactly what is missing.
+     */
     List<Received> readUntil(Predicate<List<Received>> done, Duration timeout) {
-        await().atMost(timeout).pollDelay(Duration.ZERO).pollInterval(Duration.ofMillis(1)).until(() -> {
-            for (ConsumerRecord<String, String> record : consumer.poll(Duration.ofMillis(200))) {
-                received.add(parse(record));
-            }
-            return done.test(received);
-        });
+        try {
+            await().atMost(timeout).pollDelay(Duration.ZERO).pollInterval(Duration.ofMillis(1)).until(() -> {
+                for (ConsumerRecord<String, String> record : consumer.poll(Duration.ofMillis(200))) {
+                    received.add(parse(record));
+                }
+                return done.test(received);
+            });
+        } catch (ConditionTimeoutException incomplete) {
+            // fall through: the assertions report the gap
+        }
         return List.copyOf(received);
     }
 

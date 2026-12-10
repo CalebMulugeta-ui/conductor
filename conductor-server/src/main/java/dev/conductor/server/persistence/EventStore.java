@@ -38,8 +38,8 @@ import org.springframework.transaction.annotation.Transactional;
  *   <li>replay history into {@link WorkflowState},
  *   <li>ask the decider which events should happen next,
  *   <li>validate each by applying it to state (an illegal event throws, so the transaction rolls back),
- *   <li>insert the events (and, with the outbox on, their outbox rows), materialize the tasks they imply,
- *       and update the projection.
+ *   <li>insert the events and their outbox rows, materialize the tasks they imply, and update the
+ *       projection.
  * </ol>
  * Either all of that commits or none of it does. Later milestones (task completion, timers, signals)
  * are new deciders, not new persistence paths.
@@ -54,7 +54,6 @@ public class EventStore {
     private final TimerRepository timers;
     private final TaskNotifier notifier;
     private final OutboxRepository outbox;
-    private final boolean outboxEnabled;
     private final boolean notifyOtherNodes;
     private final RetryPolicy workflowTaskRetry;
     private final DoubleSupplier jitter;
@@ -69,7 +68,6 @@ public class EventStore {
         this.timers = timers;
         this.notifier = notifier;
         this.outbox = outbox;
-        this.outboxEnabled = properties.outbox().enabled();
         this.notifyOtherNodes = properties.poll().listenNotify();
         ConductorProperties.WorkflowTask wt = properties.workflowTask();
         // Workflow tasks that keep failing (e.g. a bug in workflow code) back off instead of hot-looping.
@@ -132,10 +130,10 @@ public class EventStore {
 
         for (RecordedEvent event : recorded) {
             insertEvent(workflowId, event);
-            if (outboxEnabled) {
-                // Same transaction as the event: it is published if and only if it committed (SPEC §4.4).
-                outbox.insert(workflowId, event.seq());
-            }
+            // Same transaction as the event: it is published if and only if it committed (SPEC §4.4).
+            // Unconditional on purpose: if this depended on node config, a node configured without the outbox
+            // (e.g. an old pod mid-rollout) would commit events that are never published.
+            outbox.insert(workflowId, event.seq());
             materialize(workflowId, state, event, now);
         }
         executions.updateProjection(workflowId, state, now);

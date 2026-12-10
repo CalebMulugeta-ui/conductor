@@ -77,8 +77,9 @@ class OutboxIT {
     TransactionTemplate tx;
 
     @BeforeEach
-    void drainAndReset() {
-        relay.runOnce(); // rows other tests in this JVM left behind
+    void startFromAnEmptyOutbox() {
+        // Every test in this JVM writes outbox rows (always on); none of them matter here.
+        jdbc.sql("DELETE FROM event_outbox").update();
         PUBLISHER.published.clear();
         PUBLISHER.failAfter = -1;
     }

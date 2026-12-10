@@ -1,5 +1,6 @@
 # Build output
 target/
+target-ide/
 *.class
 
 # IDEs

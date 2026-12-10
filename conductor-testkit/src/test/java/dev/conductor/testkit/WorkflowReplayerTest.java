@@ -113,6 +113,17 @@ class WorkflowReplayerTest {
     }
 
     @Test
+    void aNonRetryableExceptionInWorkflowCodeFailsTheWorkflowWithItsOwnType() {
+        // A class name is language-specific; an explicit type is the portable contract (the Python SDK agrees).
+        WorkflowTaskResult result = started().replay((ctx, input) -> {
+            throw new NonRetryableException("OrderFailed", "out of stock");
+        });
+
+        assertThat(result.commands()).singleElement().satisfies(c ->
+                assertThat(c.getFailWorkflow().getFailure().getType()).isEqualTo("OrderFailed"));
+    }
+
+    @Test
     void aDifferentActivityAtARecordedSeqIsNonDeterministic() {
         WorkflowFunction changed = (ctx, input) -> ctx.executeActivity("refund", input);
 

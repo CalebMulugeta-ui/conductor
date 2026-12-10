@@ -30,6 +30,7 @@ import io.grpc.stub.StreamObserver;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -58,7 +59,8 @@ class WorkerGrpcService extends WorkerServiceGrpc.WorkerServiceImplBase {
     public void pollWorkflowTask(PollWorkflowTaskRequest request, StreamObserver<PollWorkflowTaskResponse> out) {
         respond(out, () -> {
             requireQueue(request.getTaskQueue());
-            return service.pollWorkflowTask(request.getTaskQueue(), request.getWorkerIdentity(), maxWait())
+            return service.pollWorkflowTask(request.getTaskQueue(), request.getWorkerIdentity(), maxWait(),
+                    callerGone())
                     .map(lease -> PollWorkflowTaskResponse.newBuilder()
                             .setTaskToken(TaskTokens.encode(lease.task().taskId(), lease.task().leaseToken()))
                             .setWorkflowId(lease.task().workflowId())
@@ -91,7 +93,8 @@ class WorkerGrpcService extends WorkerServiceGrpc.WorkerServiceImplBase {
     public void pollActivityTask(PollActivityTaskRequest request, StreamObserver<PollActivityTaskResponse> out) {
         respond(out, () -> {
             requireQueue(request.getTaskQueue());
-            return service.pollActivityTask(request.getTaskQueue(), request.getWorkerIdentity(), maxWait())
+            return service.pollActivityTask(request.getTaskQueue(), request.getWorkerIdentity(), maxWait(),
+                    callerGone())
                     .map(this::toActivityResponse)
                     .orElse(PollActivityTaskResponse.getDefaultInstance());
         });
@@ -142,6 +145,12 @@ class WorkerGrpcService extends WorkerServiceGrpc.WorkerServiceImplBase {
     }
 
     // ---------- helpers ----------
+
+    /** Captured on the request thread: gRPC marks the call's Context cancelled when the client goes away. */
+    private static BooleanSupplier callerGone() {
+        Context call = Context.current();
+        return call::isCancelled;
+    }
 
     /** The configured long-poll timeout, shortened if the client's own deadline is sooner. */
     private Duration maxWait() {

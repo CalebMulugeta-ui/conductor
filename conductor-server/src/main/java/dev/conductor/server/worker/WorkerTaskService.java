@@ -25,6 +25,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.BooleanSupplier;
 import java.util.function.DoubleSupplier;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
@@ -73,22 +74,36 @@ public class WorkerTaskService {
     // Polling
     // =====================================================================================
 
-    public Optional<WorkflowTaskLease> pollWorkflowTask(String queue, String identity, Duration maxWait) {
-        return longPoll(TaskKind.WORKFLOW, queue, maxWait, () -> tx.execute(s -> tryLeaseWorkflowTask(queue, identity)));
+    /** @param callerGone true once the polling worker has disconnected or given up; checked before each lease */
+    public Optional<WorkflowTaskLease> pollWorkflowTask(String queue, String identity, Duration maxWait,
+                                                        BooleanSupplier callerGone) {
+        return longPoll(TaskKind.WORKFLOW, queue, maxWait, callerGone,
+                () -> tx.execute(s -> tryLeaseWorkflowTask(queue, identity)));
     }
 
-    public Optional<TaskRow> pollActivityTask(String queue, String identity, Duration maxWait) {
-        return longPoll(TaskKind.ACTIVITY, queue, maxWait, () -> tx.execute(s -> tryLeaseActivityTask(queue, identity)));
+    public Optional<TaskRow> pollActivityTask(String queue, String identity, Duration maxWait,
+                                              BooleanSupplier callerGone) {
+        return longPoll(TaskKind.ACTIVITY, queue, maxWait, callerGone,
+                () -> tx.execute(s -> tryLeaseActivityTask(queue, identity)));
     }
 
     /**
      * Try to lease; if nothing is available, wait for a wake-up signal or the re-check interval, then try
      * again, until maxWait runs out. Each attempt is its own short transaction: we never hold a DB
      * connection or a lock while waiting.
+     *
+     * <p>Before every attempt we check that the caller is still there. A worker that crashed mid-poll
+     * leaves its poll waiting here; without the check, the next wake-up would lease a task to nobody and
+     * the task would sit until its lease expired. (A cancel that lands after the lease commits can't be
+     * prevented; the lease timeout covers that rare case.)
      */
-    private <T> Optional<T> longPoll(TaskKind kind, String queue, Duration maxWait, Supplier<Optional<T>> attempt) {
+    private <T> Optional<T> longPoll(TaskKind kind, String queue, Duration maxWait, BooleanSupplier callerGone,
+                                     Supplier<Optional<T>> attempt) {
         long deadline = System.nanoTime() + maxWait.toNanos();
         while (true) {
+            if (callerGone.getAsBoolean()) {
+                return Optional.empty();
+            }
             long version = notifier.version(kind, queue);
             Optional<T> result = attempt.get();
             if (result.isPresent()) {

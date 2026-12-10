@@ -1,0 +1,139 @@
+package dev.conductor.server.chaos;
+
+import static org.awaitility.Awaitility.await;
+
+import dev.conductor.server.ConductorServerApplication;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.net.ServerSocket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import org.testcontainers.containers.PostgreSQLContainer;
+
+/**
+ * One engine node running in its own JVM, so a test can kill it the way production kills a node:
+ * {@link Process#destroyForcibly()} is SIGKILL on Linux and TerminateProcess on Windows. Nothing gets to
+ * clean up, open transactions are rolled back by Postgres when the connections drop, and a response the
+ * engine committed but hadn't sent yet is simply lost.
+ *
+ * <p>Why not stop and recreate a Spring context in the test JVM? Closing a context is a graceful shutdown
+ * (in-flight calls finish, the gRPC server drains), which is exactly the case that doesn't need testing.
+ *
+ * <p>The child reuses the test classpath (via the CLASSPATH variable, which avoids Windows' command-line
+ * length limit) and keeps the same ports across restarts, so workers reconnect to the same address the
+ * way they would behind a load balancer.
+ */
+final class EngineProcess implements AutoCloseable {
+
+    private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(1)).build();
+
+    private final PostgreSQLContainer<?> db;
+    private final Map<String, String> properties;
+    private final int grpcPort = freePort();
+    private final int httpPort = freePort();
+    private final Path log;
+    private Process process;
+
+    EngineProcess(PostgreSQLContainer<?> db, Map<String, String> properties) {
+        this.db = db;
+        this.properties = properties;
+        try {
+            Path dir = Files.createDirectories(Path.of("target", "engine-logs"));
+            this.log = dir.resolve("engine-" + grpcPort + ".log");
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        Runtime.getRuntime().addShutdownHook(new Thread(this::kill)); // never leak a child JVM
+    }
+
+    int grpcPort() {
+        return grpcPort;
+    }
+
+    URI api(String path) {
+        return URI.create("http://localhost:" + httpPort + "/api/v1" + path);
+    }
+
+    /** Launches the JVM and blocks until the readiness probe says UP. Returns the startup time. */
+    Duration start() {
+        long begin = System.nanoTime();
+        List<String> command = new ArrayList<>(List.of(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-Xmx512m",
+                "-XX:TieredStopAtLevel=1", // faster startup; this JVM lives for seconds
+                ConductorServerApplication.class.getName(),
+                "--spring.datasource.url=" + db.getJdbcUrl(),
+                "--spring.datasource.username=" + db.getUsername(),
+                "--spring.datasource.password=" + db.getPassword(),
+                "--server.port=" + httpPort,
+                "--conductor.grpc.port=" + grpcPort,
+                "--spring.main.banner-mode=off"));
+        properties.forEach((k, v) -> command.add("--" + k + "=" + v));
+        ProcessBuilder builder = new ProcessBuilder(command)
+                .redirectErrorStream(true)
+                .redirectOutput(ProcessBuilder.Redirect.appendTo(log.toFile()));
+        builder.environment().put("CLASSPATH", System.getProperty("java.class.path"));
+        try {
+            process = builder.start();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(100)).until(() -> {
+            if (!process.isAlive()) {
+                throw new IllegalStateException("engine exited with " + process.exitValue() + "; see " + log);
+            }
+            return isReady();
+        });
+        return Duration.ofNanos(System.nanoTime() - begin);
+    }
+
+    /** Hard kill, no shutdown hooks, no draining. Returns once the process is gone. */
+    void kill() {
+        Process p = process;
+        if (p == null) {
+            return;
+        }
+        p.destroyForcibly();
+        try {
+            p.waitFor(10, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    @Override
+    public void close() {
+        kill();
+    }
+
+    private boolean isReady() {
+        try {
+            HttpResponse<Void> response = HTTP.send(HttpRequest.newBuilder(
+                            URI.create("http://localhost:" + httpPort + "/actuator/health/readiness"))
+                    .timeout(Duration.ofSeconds(1)).build(), HttpResponse.BodyHandlers.discarding());
+            return response.statusCode() == 200;
+        } catch (IOException e) {
+            return false; // not listening yet
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    private static int freePort() {
+        try (ServerSocket socket = new ServerSocket(0)) {
+            return socket.getLocalPort();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+}

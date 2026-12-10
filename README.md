@@ -1,0 +1,58 @@
+# Conductor
+
+**A durable workflow engine for AI agents.** Long-running, multi-step workflows (LLM calls, human approvals, external APIs) survive worker and server crashes. Every step's outcome is persisted to an event log, and execution resumes from the last checkpoint without re-running completed steps.
+
+> 🚧 Work in progress. See the [roadmap](#roadmap).
+
+## Features (planned)
+- Event-sourced workflow state in PostgreSQL. Workflow transitions happen exactly once.
+- gRPC worker protocol with task leases, heartbeats, retries with exponential backoff, and timeouts
+- Crash recovery via deterministic replay, verified by fault-injection tests
+- Sagas with compensation, durable timers, human-approval signals
+- Python SDK with `@workflow` / `@activity` decorators
+- Horizontally scalable engine nodes, Kafka event stream
+- OpenTelemetry tracing, Prometheus metrics, Grafana dashboards
+- Helm chart and Terraform for AWS (EKS + RDS)
+
+## Architecture
+See [SPEC.md](SPEC.md) for the full design: components, data model, protocols and delivery guarantees.
+
+## Quickstart (development)
+
+Prerequisites: Java 21, Docker. Maven comes from the included wrapper.
+
+```powershell
+# Start Postgres (listens on host port 5433)
+docker compose -f deploy/docker-compose.yml up -d --wait
+
+# Build and run all tests (integration tests use Testcontainers, so Docker must be running)
+.\mvnw.cmd verify
+
+# Run the engine
+.\mvnw.cmd -pl conductor-server spring-boot:run
+curl http://localhost:8080/actuator/health
+```
+
+On macOS/Linux, use `./mvnw` instead of `.\mvnw.cmd`.
+
+## Project layout
+| Path | Contents |
+|---|---|
+| `conductor-core/` | Pure domain logic: events, state reducer, retry policy |
+| `conductor-proto/` | gRPC/protobuf worker protocol |
+| `conductor-server/` | Spring Boot engine: REST API, gRPC service, persistence |
+| `conductor-testkit/` | Java test worker for integration and chaos tests |
+| `deploy/` | Docker Compose, (later) Helm and Terraform |
+| `docs/learning/` | Per-milestone design notes |
+
+## Roadmap
+- [x] M0: Scaffold (Maven modules, Compose Postgres, CI)
+- [ ] M1: Event-sourced persistence and REST API
+- [ ] M2: gRPC worker protocol, leases, retries, timeouts
+- [ ] M3: Crash recovery and fault-injection tests
+- [ ] M4: Sagas, durable timers, signals
+- [ ] M5: Python SDK and AI research-agent demo
+- [ ] M6: Multi-node scaling and Kafka event stream
+- [ ] M7: Observability
+- [ ] M8: Docker, Helm, Terraform
+- [ ] M9: Load testing and benchmarks

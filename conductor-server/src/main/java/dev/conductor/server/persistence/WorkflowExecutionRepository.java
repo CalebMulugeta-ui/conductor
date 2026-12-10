@@ -62,6 +62,19 @@ public class WorkflowExecutionRepository {
                 .isPresent();
     }
 
+    /**
+     * Like {@link #lockForUpdate}, but gives up instead of waiting if another transaction holds the row.
+     * False means "locked elsewhere" (or no such workflow). Background scanners use this so N engine nodes
+     * divide the due work between them instead of queueing on the same rows.
+     */
+    public boolean tryLockForUpdate(String workflowId) {
+        return jdbc.sql("SELECT 1 FROM workflow_executions WHERE workflow_id = ? FOR UPDATE SKIP LOCKED")
+                .param(workflowId)
+                .query(Integer.class)
+                .optional()
+                .isPresent();
+    }
+
     public boolean exists(String workflowId) {
         return jdbc.sql("SELECT 1 FROM workflow_executions WHERE workflow_id = ?")
                 .param(workflowId)

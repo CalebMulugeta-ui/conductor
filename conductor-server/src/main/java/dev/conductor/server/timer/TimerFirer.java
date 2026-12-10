@@ -52,15 +52,14 @@ public class TimerFirer extends BackgroundScanner {
 
     /**
      * Fires one timer in its own transaction, so a failure on one workflow can't block the others.
-     * Idempotent: calling it again (or from another node) for the same timer records nothing.
+     * Idempotent: calling it again (or from another node) for the same timer records nothing. If the
+     * workflow is locked (another node is firing this timer, or a worker is completing a task), it is
+     * skipped rather than waited for; if still due, the next pass fires it.
      */
     public void fire(DueTimer due) {
-        tx.executeWithoutResult(s -> {
-            var result = eventStore.transition(due.workflowId(),
-                    state -> WorkflowDecisions.fireTimer(state, due.timerSeq()));
-            if (result.newEvents().isEmpty()) {
-                timers.retireIfPending(due.workflowId(), due.timerSeq());
-            }
-        });
+        tx.executeWithoutResult(s -> eventStore.tryTransition(due.workflowId(),
+                        state -> WorkflowDecisions.fireTimer(state, due.timerSeq()))
+                .filter(result -> result.newEvents().isEmpty())
+                .ifPresent(nothingToFire -> timers.retireIfPending(due.workflowId(), due.timerSeq())));
     }
 }

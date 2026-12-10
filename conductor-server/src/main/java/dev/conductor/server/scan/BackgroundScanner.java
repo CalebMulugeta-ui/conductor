@@ -11,7 +11,9 @@ import org.springframework.context.SmartLifecycle;
 /**
  * A periodic database scan that runs on every engine node (the lease reaper, the timer firer). Scanners
  * need no leader election: each found item is re-checked under its workflow's row lock, so two nodes
- * handling the same item is harmless (the second finds nothing to do).
+ * handling the same item is harmless (the second finds nothing to do). For efficiency the lock is taken with
+ * SKIP LOCKED ({@code EventStore.tryTransition}): a node steps over a workflow another node is handling
+ * instead of queueing behind it, so N nodes split the due work rather than all walking it in lockstep.
  *
  * <p>Started and stopped with the Spring context, so a node stops scanning before its connection pool
  * closes.

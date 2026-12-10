@@ -20,6 +20,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.DoubleSupplier;
 import java.util.function.Function;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -79,6 +80,24 @@ public class EventStore {
         WorkflowState state = WorkflowState.replay(readHistory(workflowId));
         List<RecordedEvent> appended = append(workflowId, state, decider.apply(state));
         return new TransitionResult(state, appended);
+    }
+
+    /**
+     * {@link #transition}, unless another transaction already holds the workflow's lock: then it does
+     * nothing and returns empty instead of waiting. For background scanners, where the item will come up
+     * again on the next pass anyway. Skipping costs a skipped item one scan interval; waiting would make
+     * every node queue behind the others on the same rows, replaying histories only to find the work done.
+     * Same lock order as {@link #transition} (workflow row first), so this adds no deadlock risk.
+     */
+    @Transactional
+    public Optional<TransitionResult> tryTransition(String workflowId,
+                                                    Function<WorkflowState, List<HistoryEvent>> decider) {
+        if (!executions.tryLockForUpdate(workflowId)) {
+            return Optional.empty();
+        }
+        WorkflowState state = WorkflowState.replay(readHistory(workflowId));
+        List<RecordedEvent> appended = append(workflowId, state, decider.apply(state));
+        return Optional.of(new TransitionResult(state, appended));
     }
 
     /**

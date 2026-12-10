@@ -193,9 +193,10 @@ public final class TestWorker implements AutoCloseable {
             }
         } catch (Exception e) {
             boolean nonRetryable = e instanceof NonRetryableException;
+            String type = e instanceof NonRetryableException n ? n.failureType() : e.getClass().getSimpleName();
             try {
                 report(s -> s.failActivityTask(FailActivityTaskRequest.newBuilder().setTaskToken(task.getTaskToken())
-                        .setFailure(failure(e.getClass().getSimpleName(), String.valueOf(e.getMessage()), nonRetryable))
+                        .setFailure(failure(type, String.valueOf(e.getMessage()), nonRetryable))
                         .build()));
             } catch (StatusRuntimeException reportError) {
                 if (reportError.getStatus().getCode() != Status.Code.FAILED_PRECONDITION) {

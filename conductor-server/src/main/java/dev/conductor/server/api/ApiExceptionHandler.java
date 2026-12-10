@@ -1,5 +1,6 @@
 package dev.conductor.server.api;
 
+import dev.conductor.core.decide.WorkflowClosedException;
 import dev.conductor.server.workflow.WorkflowIdConflictException;
 import dev.conductor.server.workflow.WorkflowNotFoundException;
 import java.util.Map;
@@ -43,6 +44,13 @@ class ApiExceptionHandler extends ResponseEntityExceptionHandler {
     ProblemDetail notFound(WorkflowNotFoundException e) {
         ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, e.getMessage());
         problem.setTitle("Workflow not found");
+        return problem;
+    }
+
+    @ExceptionHandler(WorkflowClosedException.class)
+    ProblemDetail closed(WorkflowClosedException e) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, e.getMessage());
+        problem.setTitle("Workflow closed");
         return problem;
     }
 

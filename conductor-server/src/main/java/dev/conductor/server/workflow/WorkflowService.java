@@ -1,5 +1,7 @@
 package dev.conductor.server.workflow;
 
+import dev.conductor.core.Payload;
+import dev.conductor.core.decide.WorkflowDecisions;
 import dev.conductor.core.history.RecordedEvent;
 import dev.conductor.core.history.WorkflowExecutionStarted;
 import dev.conductor.core.history.WorkflowTaskScheduled;
@@ -46,6 +48,18 @@ public class WorkflowService {
             throw new WorkflowIdConflictException(workflowId, existing.workflowType());
         }
         return new StartResult(existing, false);
+    }
+
+    /**
+     * Delivers a signal (SPEC §6.8): appends SignalReceived and wakes the workflow, in one transition.
+     *
+     * @param requestId optional client idempotency key; a retry with the same key records nothing
+     * @return true if the signal was recorded, false if it was a duplicate of an earlier request
+     * @throws dev.conductor.core.decide.WorkflowClosedException if the workflow has already closed
+     */
+    public boolean signal(String workflowId, String signalName, Payload payload, String requestId) {
+        return !eventStore.transition(workflowId,
+                state -> WorkflowDecisions.signal(state, signalName, payload, requestId)).newEvents().isEmpty();
     }
 
     @Transactional(readOnly = true)

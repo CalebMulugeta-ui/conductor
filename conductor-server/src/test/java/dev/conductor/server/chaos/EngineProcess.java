@@ -129,11 +129,22 @@ final class EngineProcess implements AutoCloseable {
         }
     }
 
+    /**
+     * A free port <em>outside</em> the OS ephemeral range (Windows 49152+, Linux 32768+). {@code new ServerSocket(0)}
+     * returns an ephemeral port, which is free only until the next outgoing connection: the port is released
+     * before the child process binds it, and on Windows ephemeral ports are handed out sequentially, so a
+     * Postgres or HTTP client socket opened in between can take it ("Port … was already in use"). Outgoing
+     * sockets never use ports below the ephemeral range, so only another listener could collide here.
+     */
     private static int freePort() {
-        try (ServerSocket socket = new ServerSocket(0)) {
-            return socket.getLocalPort();
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
+        for (int i = 0; i < 100; i++) {
+            int candidate = 20_000 + java.util.concurrent.ThreadLocalRandom.current().nextInt(10_000);
+            try (ServerSocket socket = new ServerSocket(candidate)) {
+                return socket.getLocalPort();
+            } catch (IOException taken) {
+                // try another
+            }
         }
+        throw new UncheckedIOException(new IOException("no free port in 20000-29999"));
     }
 }

@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 
 /**
  * Replays a workflow against its history (SPEC §3.1). Each {@link #executeActivity} call gets the next
@@ -24,7 +25,10 @@ import java.util.Map;
  *   <li>scheduled but no result yet: the workflow is blocked, so stop here;
  *   <li>not scheduled: emit a ScheduleActivity command, then stop.
  * </ul>
- * Sequential workflows only. Determinism checks arrive in M3.
+ * Sequential workflows only. Replay is checked against history: calling a different activity type at a
+ * recorded seq, or never reaching a recorded activity, throws {@link NonDeterminismError} (SPEC §6.5).
+ * Only the activity type is compared, not the input (Temporal does the same): inputs are usually built
+ * from recorded results anyway, and comparing them would block harmless fixes to in-flight workflows.
  */
 public final class WorkflowContext {
 
@@ -33,6 +37,7 @@ public final class WorkflowContext {
     private final String workflowId;
     private final String inputJson;
     private final Map<Long, Long> scheduledSeqByActivitySeq = new HashMap<>();
+    private final Map<Long, String> activityTypeByActivitySeq = new TreeMap<>();
     private final Map<Long, JsonNode> outcomeByScheduledSeq = new HashMap<>();
     private final Map<Long, String> outcomeTypeByScheduledSeq = new HashMap<>();
     private final List<Command> commands = new ArrayList<>();
@@ -45,8 +50,11 @@ public final class WorkflowContext {
             JsonNode attrs = parse(event.getAttributesJson());
             switch (event.getEventType()) {
                 case "WorkflowExecutionStarted" -> input = jsonOrNull(attrs.get("input"));
-                case "ActivityTaskScheduled" ->
-                        scheduledSeqByActivitySeq.put(attrs.get("activitySeq").asLong(), event.getSeq());
+                case "ActivityTaskScheduled" -> {
+                    long activitySeq = attrs.get("activitySeq").asLong();
+                    scheduledSeqByActivitySeq.put(activitySeq, event.getSeq());
+                    activityTypeByActivitySeq.put(activitySeq, attrs.get("activityType").asText());
+                }
                 case "ActivityTaskCompleted", "ActivityTaskFailed", "ActivityTaskTimedOut" -> {
                     long scheduledSeq = attrs.get("scheduledSeq").asLong();
                     outcomeByScheduledSeq.put(scheduledSeq, attrs);
@@ -79,6 +87,11 @@ public final class WorkflowContext {
     public String executeActivity(String activityType, String inputJson, ActivityOptions options) {
         long activitySeq = nextActivitySeq++;
         Long scheduledSeq = scheduledSeqByActivitySeq.get(activitySeq);
+        String recordedType = activityTypeByActivitySeq.get(activitySeq);
+        if (recordedType != null && !recordedType.equals(activityType)) {
+            throw new NonDeterminismError("activitySeq " + activitySeq + ": history recorded activity '"
+                    + recordedType + "' but the workflow code now calls '" + activityType + "'");
+        }
         if (scheduledSeq == null) {
             ScheduleActivityCommand.Builder command = ScheduleActivityCommand.newBuilder()
                     .setActivitySeq(activitySeq)
@@ -102,6 +115,21 @@ public final class WorkflowContext {
                     outcome.get("failure").get("type").asText(), outcome.get("failure").get("message").asText());
             default -> throw new ActivityFailedException("Timeout", outcome.get("timeoutType").asText());
         };
+    }
+
+    /**
+     * Called after the run ends (completed, failed or blocked). Sequential code reaches activities in
+     * seq order, so a recorded activitySeq at or beyond the next unused one means the code took a
+     * different path than when the history was written.
+     */
+    void requireAllRecordedActivitiesReached() {
+        activityTypeByActivitySeq.forEach((activitySeq, type) -> {
+            if (activitySeq >= nextActivitySeq) {
+                throw new NonDeterminismError("history recorded activity '" + type + "' at activitySeq "
+                        + activitySeq + " but the workflow code no longer reaches it (it stopped after "
+                        + (nextActivitySeq - 1) + " activities)");
+            }
+        });
     }
 
     static Payload payload(String json) {

@@ -242,9 +242,13 @@ public class WorkerTaskService {
     // Timeouts (called by LeaseReaper)
     // =====================================================================================
 
-    /** Handles one expired lease: the worker holding it is presumed dead (or too slow). */
+    /**
+     * Handles one expired lease: the worker holding it is presumed dead (or too slow). Skips the task if its
+     * workflow is locked right now (another node's reaper, or a transition in progress); a lease that is
+     * still expired comes up again on the next pass. See {@link EventStore#tryTransition}.
+     */
     public void timeOutExpiredLease(ExpiredLease expired) {
-        tx.executeWithoutResult(s -> eventStore.transition(expired.workflowId(), state -> {
+        tx.executeWithoutResult(s -> eventStore.tryTransition(expired.workflowId(), state -> {
             Optional<TaskRow> locked = tasks.lockLeased(expired.taskId(), expired.leaseToken());
             if (locked.isEmpty()) {
                 return List.of(); // completed or re-leased since the scan; nothing to do
@@ -278,9 +282,9 @@ public class WorkerTaskService {
         }));
     }
 
-    /** An activity nobody picked up before its schedule-to-close deadline (e.g. no workers running). */
+    /** An activity nobody picked up before its schedule-to-close deadline (e.g. no workers running). Skips if locked. */
     public void timeOutOverduePendingTask(OverdueTask overdue) {
-        tx.executeWithoutResult(s -> eventStore.transition(overdue.workflowId(), state -> {
+        tx.executeWithoutResult(s -> eventStore.tryTransition(overdue.workflowId(), state -> {
             Optional<TaskRow> locked = tasks.lockPending(overdue.taskId());
             if (locked.isEmpty() || locked.get().scheduleToCloseDeadline().isAfter(tasks.dbNow())) {
                 return List.of();

@@ -4,6 +4,11 @@ import dev.conductor.core.RetryPolicy;
 import dev.conductor.core.history.ActivityTaskScheduled;
 import dev.conductor.core.history.HistoryEvent;
 import dev.conductor.core.history.RecordedEvent;
+import dev.conductor.core.history.TimerCanceled;
+import dev.conductor.core.history.TimerFired;
+import dev.conductor.core.history.TimerStarted;
+import dev.conductor.core.history.WorkflowExecutionCompleted;
+import dev.conductor.core.history.WorkflowExecutionFailed;
 import dev.conductor.core.history.WorkflowTaskScheduled;
 import dev.conductor.core.state.WorkflowState;
 import dev.conductor.server.config.ConductorProperties;
@@ -43,17 +48,19 @@ public class EventStore {
     private final EventCodec codec;
     private final WorkflowExecutionRepository executions;
     private final TaskRepository tasks;
+    private final TimerRepository timers;
     private final TaskNotifier notifier;
     private final RetryPolicy workflowTaskRetry;
     private final DoubleSupplier jitter;
 
     public EventStore(JdbcClient jdbc, EventCodec codec, WorkflowExecutionRepository executions,
-                      TaskRepository tasks, TaskNotifier notifier, ConductorProperties properties,
-                      DoubleSupplier retryJitter) {
+                      TaskRepository tasks, TimerRepository timers, TaskNotifier notifier,
+                      ConductorProperties properties, DoubleSupplier retryJitter) {
         this.jdbc = jdbc;
         this.codec = codec;
         this.executions = executions;
         this.tasks = tasks;
+        this.timers = timers;
         this.notifier = notifier;
         ConductorProperties.WorkflowTask wt = properties.workflowTask();
         // Workflow tasks that keep failing (e.g. a bug in workflow code) back off instead of hot-looping.
@@ -98,7 +105,7 @@ public class EventStore {
 
         for (RecordedEvent event : recorded) {
             insertEvent(workflowId, event);
-            materializeTask(workflowId, state, event, now);
+            materialize(workflowId, state, event, now);
         }
         executions.updateProjection(workflowId, state, now);
         return recorded;
@@ -132,11 +139,11 @@ public class EventStore {
     }
 
     /**
-     * Events that schedule work create the matching queue row in the same transaction. This is why the
-     * queue lives in Postgres: "event recorded" and "work enqueued" can never disagree (SPEC §4.2).
+     * Events that schedule work create the matching queue or timer row in the same transaction. This is why
+     * the queue lives in Postgres: "event recorded" and "work enqueued" can never disagree (SPEC §4.2).
      * Leasing, completing and retrying existing task rows happens in WorkerTaskService, under the same lock.
      */
-    private void materializeTask(String workflowId, WorkflowState state, RecordedEvent event, Instant now) {
+    private void materialize(String workflowId, WorkflowState state, RecordedEvent event, Instant now) {
         switch (event.event()) {
             case WorkflowTaskScheduled e -> {
                 int failures = state.consecutiveWorkflowTaskFailures();
@@ -150,8 +157,13 @@ public class EventStore {
                 tasks.insertActivityTask(workflowId, event.seq(), e, now);
                 notifier.notifyAfterCommit(TaskKind.ACTIVITY, e.taskQueue());
             }
+            case TimerStarted e -> timers.insert(workflowId, e.timerSeq(), event.seq(), now.plus(e.duration()));
+            case TimerFired e -> timers.markFired(workflowId, e.timerSeq());
+            case TimerCanceled e -> timers.markCanceled(workflowId, e.timerSeq());
+            case WorkflowExecutionCompleted e -> timers.cancelAllPending(workflowId);
+            case WorkflowExecutionFailed e -> timers.cancelAllPending(workflowId);
             default -> {
-                // Other events don't create tasks.
+                // Other events don't create or change rows.
             }
         }
     }

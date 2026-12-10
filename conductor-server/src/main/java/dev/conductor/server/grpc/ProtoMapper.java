@@ -8,10 +8,12 @@ import dev.conductor.core.ActivityOptions;
 import dev.conductor.core.Failure;
 import dev.conductor.core.Payload;
 import dev.conductor.core.RetryPolicy;
+import dev.conductor.core.command.CancelTimer;
 import dev.conductor.core.command.Command;
 import dev.conductor.core.command.CompleteWorkflow;
 import dev.conductor.core.command.FailWorkflow;
 import dev.conductor.core.command.ScheduleActivity;
+import dev.conductor.core.command.StartTimer;
 import dev.conductor.core.history.RecordedEvent;
 import dev.conductor.proto.v1.HistoryEvent;
 import dev.conductor.server.persistence.EventCodec;
@@ -84,6 +86,9 @@ class ProtoMapper {
             }
             case COMPLETE_WORKFLOW -> new CompleteWorkflow(toPayload(proto.getCompleteWorkflow().getResult()));
             case FAIL_WORKFLOW -> new FailWorkflow(toFailure(proto.getFailWorkflow().getFailure()));
+            case START_TIMER -> new StartTimer(proto.getStartTimer().getTimerSeq(),
+                    toDuration(proto.getStartTimer().getDuration()));
+            case CANCEL_TIMER -> new CancelTimer(proto.getCancelTimer().getTimerSeq());
             case COMMAND_NOT_SET -> throw new IllegalArgumentException("command not set");
         };
     }

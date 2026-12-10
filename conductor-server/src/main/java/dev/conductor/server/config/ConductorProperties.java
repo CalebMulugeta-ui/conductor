@@ -10,7 +10,8 @@ public record ConductorProperties(
         @DefaultValue Grpc grpc,
         @DefaultValue Poll poll,
         @DefaultValue WorkflowTask workflowTask,
-        @DefaultValue Reaper reaper) {
+        @DefaultValue Reaper reaper,
+        @DefaultValue Timers timers) {
 
     /** @param port 0 = pick a free port (tests) */
     public record Grpc(@DefaultValue("9090") int port, @DefaultValue("10s") Duration shutdownGracePeriod) {
@@ -31,5 +32,12 @@ public record ConductorProperties(
     }
 
     public record Reaper(@DefaultValue("1s") Duration interval, @DefaultValue("100") int batchSize) {
+    }
+
+    /**
+     * @param interval how often the timer firer scans for due timers; this bounds firing precision
+     *                 (a timer fires up to one interval late), which is fine at workflow time scales
+     */
+    public record Timers(@DefaultValue("1s") Duration interval, @DefaultValue("100") int batchSize) {
     }
 }

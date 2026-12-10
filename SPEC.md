@@ -1,0 +1,423 @@
+# Conductor: Specification
+
+Conductor is a durable workflow engine for long-running, failure-prone work, AI agent tasks in particular. It is modeled on Temporal and deliberately much smaller. A workflow is ordinary code made of steps. Every step's outcome is stored in an append-only **event log**. If a worker or an engine node dies, execution picks up from the last recorded event and no completed step runs again.
+
+This document is the source of truth for architecture, data model and milestone acceptance criteria. When the design changes, update this file in the same commit as the code.
+
+---
+
+## 1. Goals and non-goals
+
+### Goals
+- **Durability.** A workflow that has started eventually reaches a terminal state, even when workers or engine nodes crash. No accepted state transition is lost.
+- **Exactly-once workflow state transitions.** Each history event is recorded exactly once, and every workflow completes exactly once.
+- **At-least-once activities, with idempotency support.** Activities (side effects) may run more than once after a crash. Conductor gives each one a stable idempotency key so it can deduplicate. (Exactly-once *side effects* are impossible in general; see §6.4.)
+- Retries with exponential backoff, timeouts, sagas with compensation, durable timers and human-approval signals.
+- Language-agnostic workers over gRPC, with a first-class Python SDK.
+- Horizontally scalable stateless engine nodes coordinated only through PostgreSQL.
+- Observable (traces, metrics, dashboard) and deployable (Helm, Terraform).
+
+### Non-goals (explicitly out of scope)
+- Multi-tenancy, namespaces, authn/authz (the API is unauthenticated; a deployment would add it at the gateway).
+- Workflow code versioning/patching, child workflows, continue-as-new, sticky worker caches. Each is described in §10 as a known limitation with the standard fix.
+- Cross-region replication.
+
+---
+
+## 2. Core concepts
+
+| Term | Meaning |
+|---|---|
+| **Workflow** | Deterministic orchestration code (`@workflow`). It decides *what* happens next and performs no I/O itself. |
+| **Activity** | A single step that does real work and side effects (`@activity`), e.g. an LLM call, an HTTP request, a DB write. It may fail and be retried. |
+| **Workflow execution** | One run of a workflow, identified by a `workflow_id`. |
+| **History** | The ordered, append-only list of events for one execution. The source of truth. |
+| **Task** | A unit of work handed to a worker. Two kinds: **workflow task** ("run your workflow code against this history and tell me the next commands") and **activity task** ("run this activity with this input"). |
+| **Command** | What a workflow task produces: `ScheduleActivity`, `StartTimer`, `CompleteWorkflow`, `FailWorkflow`. |
+| **Task queue** | A named queue that workers poll (e.g. `research-agent`). It routes tasks to the workers that host the matching code. |
+| **Lease** | A time-bounded claim that one worker holds on a task. It is renewed by heartbeats, and it expires so the task can be redelivered when the worker dies. |
+| **Signal** | An external message delivered to a running workflow (e.g. `approve`). |
+
+---
+
+## 3. Architecture
+
+```
+            REST (JSON)                              gRPC (protobuf, long-poll)
+ Client ───────────────────►┌────────────────────────┐◄──────────────────── Worker (Python SDK / Java testkit)
+ (curl, UI, SDK client)     │     Engine node (N×)   │   PollWorkflowTask      ├─ workflow code (replayed)
+                            │  Spring Boot, stateless│   PollActivityTask      └─ activity code (side effects)
+                            │                        │   Heartbeat / Complete / Fail
+                            │  ┌──────────────────┐  │
+                            │  │ API layer        │  │  REST controllers, gRPC service
+                            │  ├──────────────────┤  │
+                            │  │ Engine core      │  │  history state machine, command
+                            │  │ (pure Java)      │  │  validation, retry/timeout policy
+                            │  ├──────────────────┤  │
+                            │  │ Persistence      │  │  JDBC, one transaction per transition
+                            │  ├──────────────────┤  │
+                            │  │ Background       │  │  lease reaper, timer firer,
+                            │  │ scanners         │  │  outbox relay (M6)
+                            │  └──────────────────┘  │
+                            └───────────┬────────────┘
+                                        │ SQL (SKIP LOCKED queues, row locks)
+                                ┌───────▼────────┐          ┌──────────┐
+                                │  PostgreSQL    │──outbox─►│  Kafka   │ (M6) workflow-events topic
+                                │ events, tasks, │  relay   └──────────┘
+                                │ timers, outbox │
+                                └────────────────┘
+```
+
+### 3.1 Key architectural decision: workflow-as-code with deterministic replay
+
+Workflow code runs **in the worker**, not in the engine. The engine never executes user code. It stores history, hands out tasks and validates the commands it gets back. Every time something happens (an activity completes, a timer fires, a signal arrives), the engine schedules a **workflow task**. A worker picks it up, re-runs the workflow function from the top against the full history, and returns whatever new commands the code produces.
+
+Replay works because each SDK call such as `await execute_activity(...)` gets a deterministic sequence number. During replay, when history already holds a result for sequence *n*, the SDK returns it immediately without calling anything. When it doesn't, the SDK emits a `ScheduleActivity(seq=n)` command and suspends the workflow.
+
+**Why this design:**
+- Workflows are plain Python/Java code (loops, `if`, `try/except`), not a JSON DSL. Sagas become a `try/except` that runs compensations.
+- The engine stays language-agnostic and small. It is a history store plus a task dispatcher.
+- Crash recovery works the same way as normal execution: a new worker replays the history. No separate recovery code path is needed, so the recovery logic gets exercised on every workflow task.
+
+**Alternatives considered:**
+- *Declarative DAG/state machine (AWS Step Functions, Argo).* Simpler engine and no determinism constraints, but control flow is limited, and dynamic agent loops ("call the LLM until it says done") are awkward to express.
+- *Checkpointing the workflow's in-memory state (serializing coroutines/stacks).* Fragile across code changes and language-specific.
+
+**Cost of this choice:** workflow code must be deterministic. It may not read the clock, generate randomness or do I/O directly; the SDK provides `workflow.now()`, `workflow.random()` and `workflow.sleep()`. On replay, the engine and SDK detect non-determinism by comparing emitted commands with recorded events (§6.5).
+
+### 3.2 Components
+
+| Component | Module | Responsibility |
+|---|---|---|
+| Engine core | `conductor-core` | Pure Java, no Spring, no I/O. Event and command types, the `WorkflowState` reducer (events → state), command validation, the retry backoff calculator, timeout rules. Unit-tested exhaustively. |
+| Protocol | `conductor-proto` | `.proto` definitions and generated Java stubs. The Python SDK generates from the same files. |
+| Engine server | `conductor-server` | Spring Boot app: REST API, gRPC `WorkerService`, JDBC repositories, Flyway migrations, background scanners, metrics/tracing. |
+| Java testkit | `conductor-testkit` | A minimal Java worker SDK (sequential workflows plus activities) used to drive integration and fault-injection tests before the Python SDK exists. |
+| Python SDK | `sdk-python/` | `@workflow` / `@activity` decorators, replay engine, worker loop, client. Not a Maven module. |
+| Load generator | `loadtest/` (M9) | Drives load and records throughput and latency. |
+| Deployment | `deploy/` | `docker-compose.yml`, Dockerfiles, Helm chart, Terraform. |
+
+**Why four Maven modules and not more:** `core` stays separate so the domain logic is provably free of framework and database dependencies, and its tests run in milliseconds. `proto` stays separate because generated code is shared by the server and the testkit. Persistence lives in `server`, because splitting it out adds wiring and no isolation benefit at this size.
+
+### 3.3 Threading model
+- Java 21 **virtual threads** are on for Spring MVC (`spring.threads.virtual.enabled=true`) and for the gRPC server executor.
+- Long-polls (`PollActivityTask` blocks up to 30s waiting for work) are the reason this matters. With platform threads, 1,000 idle pollers would pin 1,000 OS threads. Virtual threads make a blocked poll cost a few KB, so the code stays simple and blocking (no reactive stack).
+- Caveat we must respect: avoid `synchronized` around blocking I/O. On JDK 21 that pins the carrier thread (fixed in JDK 24). Use `ReentrantLock` instead.
+
+---
+
+## 4. Data model (PostgreSQL)
+
+All state changes for one workflow happen in a **single database transaction**: append events, update the execution row, create/complete tasks, and (M6) write outbox rows. That transaction is the whole correctness argument. Either the transition happened completely or it didn't happen at all.
+
+All timestamps come from the database clock (`now()`), never from node clocks. With multiple engine nodes, clock skew between machines would otherwise cause early or late timeouts.
+
+### 4.1 Tables
+
+```sql
+-- One row per workflow execution. Holds the current derived state for fast reads and for locking.
+workflow_executions (
+  workflow_id          text PRIMARY KEY,          -- client-supplied business id or generated UUID
+  workflow_type        text NOT NULL,
+  task_queue           text NOT NULL,
+  status               text NOT NULL,             -- RUNNING | COMPLETED | FAILED | CANCELED
+  input                jsonb,
+  result               jsonb,
+  failure              jsonb,
+  next_event_seq       bigint NOT NULL,           -- next history sequence number to assign
+  workflow_task_open   boolean NOT NULL,          -- a workflow task is scheduled or in flight
+  needs_workflow_task  boolean NOT NULL,          -- new events arrived while a workflow task was in flight
+  created_at           timestamptz NOT NULL,
+  updated_at           timestamptz NOT NULL,
+  closed_at            timestamptz
+)
+
+-- Append-only event log. The source of truth; workflow_executions is a cache of it.
+workflow_events (
+  workflow_id   text NOT NULL REFERENCES workflow_executions,
+  seq           bigint NOT NULL,                  -- 1, 2, 3 … contiguous per workflow
+  event_type    text NOT NULL,
+  attributes    jsonb NOT NULL,
+  created_at    timestamptz NOT NULL,
+  PRIMARY KEY (workflow_id, seq)                  -- uniqueness = no duplicate/forked history
+)
+
+-- Work queue for both task kinds, polled with FOR UPDATE SKIP LOCKED.
+tasks (
+  task_id             bigserial PRIMARY KEY,
+  workflow_id         text NOT NULL,
+  kind                text NOT NULL,              -- WORKFLOW | ACTIVITY
+  task_queue          text NOT NULL,
+  activity_seq        bigint,                     -- command seq the activity belongs to
+  activity_type       text,
+  input               jsonb,
+  status              text NOT NULL,              -- PENDING | LEASED | COMPLETED
+  attempt             int NOT NULL DEFAULT 1,
+  visible_at          timestamptz NOT NULL,       -- not pollable before this (retry backoff)
+  lease_token         uuid,                       -- fencing token, new on every lease
+  lease_owner         text,                       -- worker identity, for debugging
+  lease_expires_at    timestamptz,                -- start-to-close or heartbeat deadline
+  last_heartbeat_at   timestamptz,
+  heartbeat_details   jsonb,                      -- progress checkpoint from the activity
+  schedule_to_close_deadline timestamptz,         -- overall deadline across all attempts
+  options             jsonb NOT NULL,             -- retry policy + timeouts
+  last_failure        jsonb,
+  created_at          timestamptz NOT NULL
+)
+-- Partial indexes keep queue scans fast as completed rows accumulate:
+--   (task_queue, kind, visible_at) WHERE status = 'PENDING'
+--   (lease_expires_at)            WHERE status = 'LEASED'
+
+-- Durable timers (M4).
+timers (
+  workflow_id  text NOT NULL,
+  timer_seq    bigint NOT NULL,
+  fire_at      timestamptz NOT NULL,
+  status       text NOT NULL,                     -- PENDING | FIRED | CANCELED
+  PRIMARY KEY (workflow_id, timer_seq)
+)  -- index (fire_at) WHERE status = 'PENDING'
+
+-- Transactional outbox for Kafka (M6).
+event_outbox (
+  id           bigserial PRIMARY KEY,
+  workflow_id  text NOT NULL,
+  seq          bigint NOT NULL,
+  payload      jsonb NOT NULL,
+  published_at timestamptz
+)
+```
+
+### 4.2 Why these choices
+- **Plain JDBC (`JdbcClient`), not JPA/Hibernate.** Event sourcing is append-only inserts and hand-tuned queue queries (`SKIP LOCKED`, `ON CONFLICT`, partial indexes). An ORM's dirty checking and entity caching add nothing here and hide the SQL the correctness argument depends on.
+- **`jsonb` for event attributes, not protobuf bytes.** History stays readable and queryable in `psql` (`attributes->>'activityType'`), which matters a lot while debugging. The cost is larger rows. The schema is enforced in Java by typed event records.
+- **The queue in Postgres, not in Kafka or Redis.** Tasks must be created *in the same transaction* as the events that cause them. If the queue lived elsewhere, we'd need two-phase commit or an outbox just to enqueue work, which is exactly the dual-write bug durable engines exist to avoid. `FOR UPDATE SKIP LOCKED` lets many pollers dequeue concurrently without blocking each other. Kafka is used only for *publishing* events to outside consumers (M6), via an outbox.
+- **A row lock on `workflow_executions` per transition (pessimistic).** Every transition begins with `SELECT … FOR UPDATE` on the execution row, so transitions for one workflow are serialized while different workflows run fully in parallel. *Alternative:* optimistic concurrency with a `version` column and retry on conflict. That is better under low contention but needs retry loops everywhere. Per-workflow contention is low and the lock is held for milliseconds, so the simpler pessimistic version wins. The `(workflow_id, seq)` primary key is a second safety net: a bug that tried to write a duplicate event would fail loudly instead of forking history.
+
+### 4.3 History event types
+
+| Event | Key attributes | Written when |
+|---|---|---|
+| `WorkflowExecutionStarted` | type, input, task_queue, trace context | start API call |
+| `WorkflowTaskScheduled` | | something needs the workflow to make progress |
+| `WorkflowTaskStarted` | worker identity | a worker polls it |
+| `WorkflowTaskCompleted` | scheduled/started seq | a worker returns commands |
+| `WorkflowTaskFailed` / `WorkflowTaskTimedOut` | cause | worker error / lease expiry |
+| `ActivityTaskScheduled` | seq, activity_type, input, options | `ScheduleActivity` command |
+| `ActivityTaskCompleted` | scheduled seq, result, attempt | final success |
+| `ActivityTaskFailed` | scheduled seq, failure, attempt | retries exhausted or non-retryable error |
+| `ActivityTaskTimedOut` | scheduled seq, timeout type | schedule-to-close exceeded |
+| `TimerStarted` / `TimerFired` / `TimerCanceled` | timer seq, fire_at | M4 |
+| `SignalReceived` | name, payload | M4 |
+| `WorkflowExecutionCompleted` / `Failed` / `Canceled` | result / failure | terminal command |
+
+**Intermediate activity attempts are not history events.** Failed attempts that will be retried are tracked in the `tasks` row (`attempt`, `last_failure`), and only the final outcome lands in history. This is what Temporal does: a flaky activity retried 50 times would otherwise bloat the history that every workflow task replays. Attempt details stay visible through the API and metrics.
+
+---
+
+## 5. Protocols
+
+### 5.1 Public REST API (`/api/v1`)
+
+| Method | Path | Behavior |
+|---|---|---|
+| `POST` | `/workflows` | Body `{workflowId?, workflowType, taskQueue, input}`. Returns `201` with the execution. **Idempotent:** if `workflowId` already exists it returns `200` with the existing execution, so clients can safely retry a start after a network timeout. |
+| `GET` | `/workflows/{id}` | Status, result/failure and timestamps. `404` if unknown. |
+| `GET` | `/workflows/{id}/history` | Full event list (debugging, demo, tests). |
+| `POST` | `/workflows/{id}/signals/{name}` | M4. Appends `SignalReceived` and schedules a workflow task. `409` if the workflow is closed. |
+| `POST` | `/workflows/{id}/cancel` | M4 (stretch). |
+
+Errors use RFC 9457 `application/problem+json` (Spring's `ProblemDetail`).
+
+### 5.2 Worker gRPC protocol (`conductor.v1.WorkerService`)
+
+```protobuf
+service WorkerService {
+  rpc PollWorkflowTask(PollWorkflowTaskRequest)   returns (PollWorkflowTaskResponse);
+  rpc CompleteWorkflowTask(CompleteWorkflowTaskRequest) returns (CompleteWorkflowTaskResponse);
+  rpc FailWorkflowTask(FailWorkflowTaskRequest)   returns (FailWorkflowTaskResponse);
+
+  rpc PollActivityTask(PollActivityTaskRequest)   returns (PollActivityTaskResponse);
+  rpc RecordActivityHeartbeat(HeartbeatRequest)   returns (HeartbeatResponse);
+  rpc CompleteActivityTask(CompleteActivityTaskRequest) returns (CompleteActivityTaskResponse);
+  rpc FailActivityTask(FailActivityTaskRequest)   returns (FailActivityTaskResponse);
+}
+```
+
+- **Long polling.** A `Poll*` call blocks up to 30s (configurable) until a task is available, then returns an empty response. That gives near-instant dispatch without a push channel and without workers hammering the DB. M2 implements the wait as a DB re-check loop with short backoff. M6 may add Postgres `LISTEN/NOTIFY` to wake pollers instantly.
+- **Task token.** An opaque `bytes` field that encodes `(task_id, lease_token)`. Every `Complete`/`Fail`/`Heartbeat` must present it.
+- **Commands** (in `CompleteWorkflowTaskRequest`): `oneof { ScheduleActivity{seq, activity_type, input, task_queue, options}, StartTimer{seq, duration}, CancelTimer{seq}, CompleteWorkflow{result}, FailWorkflow{failure} }`.
+- **Payloads** are `{bytes data; string encoding}` with `encoding = "json/plain"` by default, so SDKs stay free to add other codecs later.
+- **Errors** use gRPC status codes: `NOT_FOUND` for an unknown task, `FAILED_PRECONDITION` for a stale lease (the worker should drop the task), `INVALID_ARGUMENT` for a malformed command.
+- **Why gRPC for workers and REST for clients:** the worker protocol is high-frequency, internal and polyglot, and benefits from strict schemas, generated stubs, HTTP/2 multiplexing and deadlines. The public API benefits from being `curl`-able and browser-friendly.
+
+---
+
+## 6. Execution semantics
+
+### 6.1 Lifecycle of a workflow (happy path)
+1. `POST /workflows` creates a single transaction: insert execution, append `WorkflowExecutionStarted` + `WorkflowTaskScheduled`, insert a `WORKFLOW` task.
+2. A worker polls and gets the task plus the full history. The engine appends `WorkflowTaskStarted`.
+3. The worker replays the workflow code. The first `execute_activity` call has no result in history, so the worker returns `[ScheduleActivity(seq=1)]`.
+4. The engine runs one transaction: append `WorkflowTaskCompleted` + `ActivityTaskScheduled`, insert an `ACTIVITY` task.
+5. An activity worker polls, runs the activity and calls `CompleteActivityTask`. The engine appends `ActivityTaskCompleted` + `WorkflowTaskScheduled` and inserts a `WORKFLOW` task.
+6. Go back to step 2. Replay now returns the activity's result for seq 1 and the code advances. Eventually it emits `CompleteWorkflow`, and the engine appends `WorkflowExecutionCompleted` and marks the execution `COMPLETED`.
+
+### 6.2 One workflow task at a time
+A workflow has **at most one outstanding workflow task** (`workflow_task_open`). If an activity completes while a workflow task is in flight, the engine appends the event and sets `needs_workflow_task = true`. When the in-flight task completes, the engine immediately schedules another. This rules out two workers replaying the same workflow concurrently and producing conflicting commands.
+
+### 6.3 Leases, fencing and crash detection
+- Polling a task sets `status=LEASED`, a fresh `lease_token`, and `lease_expires_at = now() + min(start_to_close, heartbeat_timeout)`.
+- A heartbeat extends `lease_expires_at` and may store `heartbeat_details`, so a retried activity can resume from its last checkpoint.
+- **Completion is fenced:** `UPDATE tasks … WHERE task_id = ? AND lease_token = ? AND status = 'LEASED'`. Zero rows updated means the lease was lost (the worker was presumed dead and the task re-leased), so the engine rejects the call with `FAILED_PRECONDITION`. This is the mechanism that stops a "zombie" worker, one that was only slow, from completing a task twice.
+- The **lease reaper** (a background scanner on every node, `SKIP LOCKED` so nodes don't collide) finds `LEASED` tasks whose `lease_expires_at < now()`:
+  - Activity task: treated as a timeout failure and handed to the retry policy (§6.4).
+  - Workflow task: append `WorkflowTaskTimedOut` and reschedule it. Replay makes this safe.
+
+### 6.4 Retries, timeouts and delivery guarantees
+- **Retry policy** (per activity, with defaults): `initial_interval=1s`, `backoff_coefficient=2.0`, `max_interval=100s`, `max_attempts=3` (0 = unlimited), `non_retryable_error_types=[]`.
+- Delay for attempt *n* is `min(max_interval, initial_interval × coefficient^(n−1))`, with ±20% **jitter**. Jitter keeps a thousand activities that failed together (e.g. an LLM API outage) from all retrying in the same millisecond.
+- A retry is the *same task row* with `attempt+1`, `status=PENDING` and `visible_at = now() + delay`. No history event is written (see §4.3).
+- **Timeouts:**
+  - `start_to_close`: the maximum duration of one attempt (lease length).
+  - `heartbeat_timeout`: the maximum gap between heartbeats. It catches a dead worker on a 2-hour activity in seconds, not hours.
+  - `schedule_to_close`: the overall deadline across all attempts. Exceeding it means `ActivityTaskTimedOut`, with no more retries.
+  - Workflow task timeout: 10s by default.
+- **Guarantees, stated precisely:**
+  - Workflow history transitions: **exactly once** (transactional append + fencing + unique `(workflow_id, seq)`).
+  - Workflow completion: **exactly once** (guarded by `status = 'RUNNING'` inside the locked transaction).
+  - Activity execution: **at least once**. If a worker finishes the side effect and crashes before `CompleteActivityTask` reaches the engine, the activity will run again. The SDK exposes a stable idempotency key `"{workflow_id}/{activity_seq}"` so activities can deduplicate downstream (e.g. pass it as an `Idempotency-Key` header). No system can do better without the downstream system participating. That is the two-generals problem in practice.
+
+### 6.5 Determinism and replay validation
+On each workflow task the SDK replays from event 1. Each command the code emits during replay must match the recorded event at the same seq (same command type and same activity type/timer). A mismatch raises `NonDeterminismError`, the SDK reports `FailWorkflowTask`, and the workflow stays blocked (it is not silently corrupted) until fixed code is deployed. The engine checks command validity too: no scheduling an already-scheduled seq, no commands after a terminal command.
+
+### 6.6 Sagas and compensation (M4)
+Sagas are an **SDK-level pattern, not an engine feature**, because workflow-as-code already provides control flow:
+
+```python
+saga = Saga()
+try:
+    booking = await workflow.execute_activity(book_flight, req)
+    saga.add_compensation(cancel_flight, booking.id)
+    await workflow.execute_activity(charge_card, req)
+except ActivityError:
+    await saga.compensate()   # runs compensations in reverse order, each durably retried
+    raise
+```
+
+Compensations are ordinary activities, so they get the same retries and crash safety. *Alternative:* engine-level compensation declared per step (the Step Functions style). That would be needed for a DSL engine but is redundant here.
+
+### 6.7 Durable timers (M4)
+`workflow.sleep(timedelta(days=1))` emits `StartTimer`. The engine appends `TimerStarted` and inserts a `timers` row. The **timer firer** scanner (`SKIP LOCKED`, any node) finds due timers, appends `TimerFired` and schedules a workflow task. While a timer is pending, nothing runs in memory, so a 30-day sleep survives every restart. Firing precision is bounded by the scan interval (default 1s), which is documented and acceptable for workflow-scale delays.
+
+### 6.8 Human approval / signals (M4)
+`POST /signals/approve` appends `SignalReceived` and schedules a workflow task. In the SDK, `await workflow.wait_for_signal("approve", timeout=timedelta(hours=24))` resolves if a matching `SignalReceived` exists in history at or after the wait point. Otherwise it emits a `StartTimer` for the timeout and suspends. Whichever event is recorded first wins, so the result is deterministic on every replay. Signals that arrive before the workflow waits for them are buffered in history and not lost.
+
+---
+
+## 7. Python SDK design (M5)
+
+- `@workflow.defn` on a class with an `async def run(...)`, and `@activity.defn` on functions (sync functions run in a thread pool, async functions on an asyncio loop).
+- **Replay driver:** workflow coroutines are *not* run on asyncio. The SDK drives them manually with `coroutine.send()` and custom awaitables, so scheduling is fully deterministic (no event-loop timing, no real I/O). `workflow.gather(...)` allows parallel activities.
+- Worker: one poll loop per task kind, bounded concurrency, a heartbeat helper (`activity.heartbeat(details)`), and graceful shutdown that finishes in-flight activities.
+- Client: a thin REST wrapper (`start_workflow`, `get_result`, `signal`).
+- Packaged with `pyproject.toml`, tested with `pytest`, stubs generated by `grpcio-tools` from `conductor-proto`.
+- **Demo — AI research agent:** `research(topic)` → `call_llm` activity (drafts a report) → `wait_for_signal("approve", timeout=24h)` → `publish` activity. On rejection or timeout the draft is discarded. If publishing fails partway, a compensation unpublishes. The LLM call defaults to a **deterministic mock**. A real Claude API call is opt-in through an `ANTHROPIC_API_KEY` env var, because it costs money (ask before enabling).
+
+---
+
+## 8. Observability (M7)
+
+- **Metrics** (Micrometer → Prometheus): workflows started/completed/failed, activity attempts by outcome, task queue depth and age of oldest pending task (the key scaling signal), poll latency, lease expirations, replay/transition duration histograms.
+- **Traces** (OpenTelemetry): the trace context captured at workflow start is stored in `WorkflowExecutionStarted` and propagated in task metadata, so one trace spans *start → each activity attempt → completion* across processes and across days. Exported via OTLP to an OTel Collector → Jaeger (local).
+- **Dashboard**: a Grafana dashboard JSON provisioned from the repo.
+- **Logs**: structured JSON with `workflow_id`, `task_id` and `trace_id` in MDC.
+
+## 9. Deployment (M8)
+- Multi-stage Dockerfile (Maven build → `eclipse-temurin:21-jre`), non-root user.
+- Helm chart: engine Deployment (N replicas, readiness and liveness via actuator), Service, ConfigMap, Postgres dependency for local use. Tested on **kind**.
+- Terraform: VPC, EKS, RDS Postgres (Multi-AZ optional), with the Helm release applied via the Helm provider. **Only `terraform fmt`/`validate` are run. `plan`/`apply` are never run without explicit approval, because they cost money.**
+
+## 10. Known limitations (and the standard fixes)
+| Limitation | Impact | Standard fix (not built) |
+|---|---|---|
+| Full history replayed on every workflow task | O(n²) work for very long workflows | Sticky execution (cache workflow state on the worker) |
+| Unbounded history size | Large rows and slow replay | Continue-as-new |
+| No code versioning | Changing workflow code breaks in-flight replays | `workflow.patched("id")` branching |
+| Single Postgres primary | Write throughput ceiling, a single point of failure | Shard by `workflow_id`, Multi-AZ failover |
+| Polling-based dispatch | Some idle DB load | `LISTEN/NOTIFY` or a matching service |
+
+---
+
+## 11. Milestones and acceptance criteria
+
+Every milestone is built test-first, ends with `.\mvnw.cmd verify` (and `pytest` where relevant) green, is committed in small commits, and ends with `docs/learning/milestone-N.md`.
+
+### M0: Scaffold
+- [ ] Maven wrapper plus a multi-module parent POM (`conductor-core`, `conductor-proto`, `conductor-server`, `conductor-testkit`) with pinned versions (Java 21, Spring Boot 3.5.x).
+- [ ] `docker-compose.yml` with Postgres 17 (healthcheck, named volume). `docker compose up -d` brings it up healthy.
+- [ ] The Spring Boot app starts against compose Postgres, and `/actuator/health` returns `UP`.
+- [ ] One smoke test per module. A Testcontainers test proves the app context starts against real Postgres.
+- [ ] GitHub Actions: `mvn verify` on push/PR (ubuntu, Temurin 21, Maven cache). Testcontainers runs there.
+- [ ] README skeleton, `.gitignore`, `.editorconfig`.
+
+### M1: Workflow model, event-sourced persistence, REST API
+- [ ] `conductor-core`: event records, `WorkflowState` reducer (fold events → state), validation of illegal transitions. Pure unit tests cover every event type and each illegal sequence.
+- [ ] Flyway `V1` migration for `workflow_executions`, `workflow_events` and `tasks`.
+- [ ] `EventStore`: append within a transaction, read history in order. Integration tests: contiguous seqs, a duplicate seq is rejected, a concurrent append to one workflow is serialized.
+- [ ] REST: `POST /workflows` (idempotent on `workflowId`), `GET /workflows/{id}`, `GET /workflows/{id}/history`. MockMvc tests plus a full-stack Testcontainers test.
+- [ ] Starting a workflow atomically creates the execution, the two initial events and a pending workflow task (verified by a test that forces a failure mid-transaction and asserts nothing persisted).
+
+### M2: gRPC worker protocol
+- [ ] The `.proto` contract compiles. gRPC server on virtual threads, gracefully shut down by Spring.
+- [ ] Poll/complete/fail for workflow and activity tasks, with long polling and `SKIP LOCKED` dequeue.
+- [ ] Leases with fencing tokens. A completion with a stale token is rejected (test).
+- [ ] Heartbeats extend leases. The lease reaper expires dead leases.
+- [ ] Retry with exponential backoff and jitter. The backoff calculator is unit-tested, and an integration test shows an activity that fails twice and succeeds on attempt 3 with the expected `visible_at` spacing.
+- [ ] start-to-close, heartbeat and schedule-to-close timeouts each have a dedicated test.
+- [ ] The Java testkit runs a 3-activity workflow end to end through gRPC.
+- [ ] One-outstanding-workflow-task rule enforced (test: an activity completes while a workflow task is in flight → exactly one follow-up workflow task).
+
+### M3: Crash recovery, replay, fault injection
+- [ ] Replay with determinism checks in the testkit. A non-deterministic workflow yields `WorkflowTaskFailed` with a clear cause.
+- [ ] Fault-injection harness: kill workers mid-activity, mid-workflow-task and between side effect and completion. Restart the engine (stop and recreate the Spring context against the same DB).
+- [ ] **Chaos test:** run ≥200 workflows while randomly killing workers and restarting engine nodes. Assert that every workflow reaches `COMPLETED`, has exactly one `WorkflowExecutionCompleted`, has contiguous history seqs, and that a history invariant checker passes on all histories.
+- [ ] Activity side-effect counter demonstrates at-least-once execution and dedup via the idempotency key.
+- [ ] Recovery time (engine restart → workflows progressing again) is measured and logged, an input for M9.
+
+### M4: Sagas, durable timers, signals
+- [ ] `StartTimer`/`CancelTimer` commands, `timers` table, timer firer. Test: a timer survives an engine restart and fires once.
+- [ ] Signals REST endpoint plus `SignalReceived`. Tests cover a signal before the wait (buffered), a signal after the wait, and a signal to a closed workflow (409).
+- [ ] Wait-for-signal with timeout: both race outcomes are deterministic on replay.
+- [ ] Saga helper in the testkit. Test: step 3 fails → compensations 2 and 1 run in reverse order, each retried on failure.
+- [ ] (Stretch) workflow cancellation.
+
+### M5: Python SDK and AI research-agent demo
+- [ ] `sdk-python` package: decorators, deterministic replay driver, worker, client, `Saga`, `wait_for_signal`, `sleep`, heartbeats.
+- [ ] pytest unit tests for the replay driver (no server). Integration tests against an engine started with Docker Compose.
+- [ ] Cross-language conformance: the same workflow scenarios pass with the Java testkit and the Python SDK.
+- [ ] Demo runs end to end with the mock LLM: start → draft → approve via `curl` → publish. Killing the Python worker mid-run and restarting it resumes the workflow correctly.
+- [ ] CI runs the Python tests.
+
+### M6: Horizontal scaling and the Kafka event stream
+- [ ] Multi-node test: 3 engine nodes on one DB. Each task is leased by exactly one node (no double dispatch). Killing a node loses nothing.
+- [ ] Background scanners are safe on N nodes (`SKIP LOCKED`). Test: a timer fires exactly once with 3 nodes.
+- [ ] Transactional outbox plus relay → Kafka topic `conductor.workflow-events`, keyed by `workflow_id` for per-workflow ordering. Test: every committed event is published, and per-workflow order is preserved (consumers dedupe on `(workflow_id, seq)`, since delivery is at-least-once).
+- [ ] Kafka (KRaft mode, no ZooKeeper) added to Docker Compose.
+- [ ] (Optional) `LISTEN/NOTIFY` poll wakeups, with measured latency impact.
+
+### M7: Observability
+- [ ] Prometheus metrics from §8 exposed at `/actuator/prometheus`, verified by a test.
+- [ ] OTel traces propagated across engine → worker (Java and Python) for one workflow, visible in Jaeger.
+- [ ] Compose stack: Prometheus, Grafana (provisioned datasource and dashboard), OTel Collector, Jaeger.
+- [ ] Structured JSON logs with workflow/trace IDs.
+
+### M8: Deployment
+- [ ] Dockerfiles for the engine and the Python demo worker. Images build in CI.
+- [ ] Helm chart installs on kind. A smoke test runs the demo workflow in-cluster. `helm lint` passes in CI.
+- [ ] Terraform for VPC, EKS and RDS passes `terraform fmt -check` and `terraform validate` in CI. **No `plan`/`apply` without explicit approval.**
+
+### M9: Load test and polish
+- [ ] Load generator measures **throughput** (workflows/s completed), **p50/p99 start-to-complete latency** for a 3-activity workflow, and **recovery time** after killing an engine node under load, at 1 and 3 engine nodes.
+- [ ] Results recorded in `docs/benchmarks.md` with hardware, configuration and the raw numbers.
+- [ ] Architecture diagram, polished README (quickstart, design overview, guarantees, limitations).
+- [ ] Resume bullets in `docs/resume.md` that cite **only measured numbers** from `docs/benchmarks.md`.

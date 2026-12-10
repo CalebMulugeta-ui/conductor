@@ -9,6 +9,10 @@ import dev.conductor.core.history.ActivityTaskScheduled;
 import dev.conductor.core.history.ActivityTaskTimedOut;
 import dev.conductor.core.history.HistoryEvent;
 import dev.conductor.core.history.RecordedEvent;
+import dev.conductor.core.history.SignalReceived;
+import dev.conductor.core.history.TimerCanceled;
+import dev.conductor.core.history.TimerFired;
+import dev.conductor.core.history.TimerStarted;
 import dev.conductor.core.history.WorkflowExecutionCompleted;
 import dev.conductor.core.history.WorkflowExecutionFailed;
 import dev.conductor.core.history.WorkflowExecutionStarted;
@@ -47,6 +51,9 @@ public final class WorkflowState {
     private WorkflowTaskState workflowTask;
     private final Map<Long, ScheduledActivity> openActivities = new LinkedHashMap<>();
     private final Set<Long> usedActivitySeqs = new HashSet<>();
+    private final Map<Long, OpenTimer> openTimers = new LinkedHashMap<>();
+    private final Set<Long> usedTimerSeqs = new HashSet<>();
+    private final Set<String> signalRequestIds = new HashSet<>();
     /** True while we are inside the run of command events that follows a WorkflowTaskCompleted. */
     private boolean inCommandBatch;
     /** An outcome arrived while a workflow task was started, so that worker replayed stale history. */
@@ -145,6 +152,27 @@ public final class WorkflowState {
             case ActivityTaskCompleted e -> closeActivity(e.scheduledSeq());
             case ActivityTaskFailed e -> closeActivity(e.scheduledSeq());
             case ActivityTaskTimedOut e -> closeActivity(e.scheduledSeq());
+            case TimerStarted e -> {
+                if (usedTimerSeqs.contains(e.timerSeq())) {
+                    throw illegal("timerSeq " + e.timerSeq() + " was already started");
+                }
+                usedTimerSeqs.add(e.timerSeq());
+                openTimers.put(e.timerSeq(), new OpenTimer(e.timerSeq(), seq, e.duration()));
+            }
+            case TimerFired e -> {
+                closeTimer(e.timerSeq());
+                markUnseenIfWorkflowTaskStarted();
+            }
+            case TimerCanceled e -> closeTimer(e.timerSeq());
+            case SignalReceived e -> {
+                if (e.requestId() != null && signalRequestIds.contains(e.requestId())) {
+                    throw illegal("signal with requestId " + e.requestId() + " was already recorded");
+                }
+                if (e.requestId() != null) {
+                    signalRequestIds.add(e.requestId());
+                }
+                markUnseenIfWorkflowTaskStarted();
+            }
             case WorkflowExecutionCompleted e -> {
                 status = WorkflowStatus.COMPLETED;
                 result = e.result();
@@ -174,6 +202,17 @@ public final class WorkflowState {
         if (openActivities.remove(scheduledSeq) == null) {
             throw illegal("no open activity scheduled at seq " + scheduledSeq);
         }
+        markUnseenIfWorkflowTaskStarted();
+    }
+
+    private void closeTimer(long timerSeq) {
+        if (openTimers.remove(timerSeq) == null) {
+            throw illegal("no open timer " + timerSeq);
+        }
+    }
+
+    /** Something the workflow must react to arrived after the in-flight worker read its history. */
+    private void markUnseenIfWorkflowTaskStarted() {
         if (workflowTask != null && workflowTask.isStarted()) {
             eventsUnseenByWorkflowTask = true;
         }
@@ -242,5 +281,20 @@ public final class WorkflowState {
     /** Open activities keyed by the seq of their ActivityTaskScheduled event, in scheduling order. */
     public Map<Long, ScheduledActivity> openActivities() {
         return Collections.unmodifiableMap(openActivities);
+    }
+
+    /** Timers that have started and neither fired nor been canceled, keyed by timerSeq. */
+    public Map<Long, OpenTimer> openTimers() {
+        return Collections.unmodifiableMap(openTimers);
+    }
+
+    /** True if a timer with this seq was ever started (whether or not it is still open). */
+    public boolean timerWasStarted(long timerSeq) {
+        return usedTimerSeqs.contains(timerSeq);
+    }
+
+    /** True if a signal with this client request id is already in history (dedup of retried signals). */
+    public boolean hasSignalRequestId(String requestId) {
+        return signalRequestIds.contains(requestId);
     }
 }

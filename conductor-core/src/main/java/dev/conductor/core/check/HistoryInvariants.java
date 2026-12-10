@@ -6,6 +6,10 @@ import dev.conductor.core.history.ActivityTaskScheduled;
 import dev.conductor.core.history.ActivityTaskTimedOut;
 import dev.conductor.core.history.HistoryEvent;
 import dev.conductor.core.history.RecordedEvent;
+import dev.conductor.core.history.SignalReceived;
+import dev.conductor.core.history.TimerCanceled;
+import dev.conductor.core.history.TimerFired;
+import dev.conductor.core.history.TimerStarted;
 import dev.conductor.core.history.WorkflowExecutionCompleted;
 import dev.conductor.core.history.WorkflowExecutionFailed;
 import dev.conductor.core.history.WorkflowExecutionStarted;
@@ -53,6 +57,10 @@ public final class HistoryInvariants {
         private final Map<Long, Long> scheduledSeqByActivitySeq = new HashMap<>();
         /** Activity scheduled-event seq → seq of its outcome event, or null while open. */
         private final Map<Long, Long> activityClosedAt = new HashMap<>();
+        private final Map<Long, Long> startedSeqByTimerSeq = new HashMap<>();
+        /** timerSeq → seq of its TimerFired/TimerCanceled event, or null while open. */
+        private final Map<Long, Long> timerClosedAt = new HashMap<>();
+        private final Map<String, Long> seqBySignalRequestId = new HashMap<>();
         private Long openTaskScheduledSeq;
         private Long openTaskStartedSeq;
         private Long terminalSeq;
@@ -122,6 +130,24 @@ public final class HistoryInvariants {
                 case ActivityTaskCompleted e -> closeActivity(e.scheduledSeq());
                 case ActivityTaskFailed e -> closeActivity(e.scheduledSeq());
                 case ActivityTaskTimedOut e -> closeActivity(e.scheduledSeq());
+                case TimerStarted e -> {
+                    Long earlier = startedSeqByTimerSeq.putIfAbsent(e.timerSeq(), seq);
+                    if (earlier != null) {
+                        violation("timerSeq " + e.timerSeq() + " already started at seq " + earlier);
+                    } else {
+                        timerClosedAt.put(e.timerSeq(), null);
+                    }
+                }
+                case TimerFired e -> closeTimer(e.timerSeq());
+                case TimerCanceled e -> closeTimer(e.timerSeq());
+                case SignalReceived e -> {
+                    if (e.requestId() != null) {
+                        Long earlier = seqBySignalRequestId.putIfAbsent(e.requestId(), seq);
+                        if (earlier != null) {
+                            violation("signal requestId " + e.requestId() + " already recorded at seq " + earlier);
+                        }
+                    }
+                }
                 case WorkflowExecutionCompleted e -> terminalSeq = seq;
                 case WorkflowExecutionFailed e -> terminalSeq = seq;
             }
@@ -149,6 +175,19 @@ public final class HistoryInvariants {
                 return;
             }
             activityClosedAt.put(scheduledSeq, seq);
+        }
+
+        private void closeTimer(long timerSeq) {
+            if (!timerClosedAt.containsKey(timerSeq)) {
+                violation("no TimerStarted for timer " + timerSeq);
+                return;
+            }
+            Long closedAt = timerClosedAt.get(timerSeq);
+            if (closedAt != null) {
+                violation("timer " + timerSeq + " already closed at seq " + closedAt);
+                return;
+            }
+            timerClosedAt.put(timerSeq, seq);
         }
 
         private void violation(String message) {

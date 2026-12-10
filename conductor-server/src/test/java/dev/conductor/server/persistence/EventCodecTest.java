@@ -14,7 +14,11 @@ import dev.conductor.core.history.ActivityTaskFailed;
 import dev.conductor.core.history.ActivityTaskScheduled;
 import dev.conductor.core.history.ActivityTaskTimedOut;
 import dev.conductor.core.history.HistoryEvent;
+import dev.conductor.core.history.SignalReceived;
 import dev.conductor.core.history.TimeoutType;
+import dev.conductor.core.history.TimerCanceled;
+import dev.conductor.core.history.TimerFired;
+import dev.conductor.core.history.TimerStarted;
 import dev.conductor.core.history.WorkflowExecutionCompleted;
 import dev.conductor.core.history.WorkflowExecutionFailed;
 import dev.conductor.core.history.WorkflowExecutionStarted;
@@ -56,6 +60,11 @@ class EventCodecTest {
                 new ActivityTaskCompleted(5, new Payload("[1,2,3]"), 2),
                 new ActivityTaskFailed(5, FAILURE, 3),
                 new ActivityTaskTimedOut(5, TimeoutType.HEARTBEAT),
+                new TimerStarted(2, Duration.ofHours(24)),
+                new TimerFired(2),
+                new TimerCanceled(2),
+                new SignalReceived("approve", new Payload("{\"approver\":\"dana\"}"), "click-1"),
+                new SignalReceived("approve", null, null),
                 new WorkflowExecutionCompleted(new Payload("\"done\"")),
                 new WorkflowExecutionFailed(FAILURE));
     }

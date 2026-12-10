@@ -28,6 +28,12 @@ public class PostgresTestcontainer {
 
     private static final PostgreSQLContainer<?> CONTAINER = new PostgreSQLContainer<>(IMAGE);
 
+    /** The shared container, started, for tests that build their own application context. */
+    public static PostgreSQLContainer<?> startedInstance() {
+        CONTAINER.start(); // no-op if already running
+        return CONTAINER;
+    }
+
     @Bean(destroyMethod = "")
     @ServiceConnection
     PostgreSQLContainer<?> postgresContainer() {

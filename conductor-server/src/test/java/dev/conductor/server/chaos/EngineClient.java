@@ -7,16 +7,23 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
-/** Starts workflows over the public REST API of an {@link EngineProcess}, surviving its restarts. */
+/**
+ * Starts workflows over the public REST API of one or more {@link EngineProcess} nodes, surviving restarts.
+ * With several nodes it acts like a load balancer: requests rotate across nodes, and a failed attempt moves
+ * on to the next node, so a dead node only costs a retry.
+ */
 final class EngineClient {
 
     private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(1)).build();
 
-    private final EngineProcess engine;
+    private final List<EngineProcess> engines;
+    private final AtomicInteger next = new AtomicInteger();
 
-    EngineClient(EngineProcess engine) {
-        this.engine = engine;
+    EngineClient(EngineProcess... engines) {
+        this.engines = List.of(engines);
     }
 
     /**
@@ -28,7 +35,7 @@ final class EngineClient {
                 + "\",\"taskQueue\":\"" + taskQueue + "\",\"input\":" + inputJson + "}";
         await().atMost(Duration.ofSeconds(90)).pollDelay(Duration.ZERO).pollInterval(Duration.ofMillis(100)).until(() -> {
             try {
-                HttpResponse<String> response = HTTP.send(HttpRequest.newBuilder(engine.api("/workflows"))
+                HttpResponse<String> response = HTTP.send(HttpRequest.newBuilder(nextEngine().api("/workflows"))
                         .timeout(Duration.ofSeconds(5))
                         .header("Content-Type", "application/json")
                         .POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
@@ -43,5 +50,9 @@ final class EngineClient {
                 return false; // engine down or restarting
             }
         });
+    }
+
+    private EngineProcess nextEngine() {
+        return engines.get(Math.floorMod(next.getAndIncrement(), engines.size()));
     }
 }

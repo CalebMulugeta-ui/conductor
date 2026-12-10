@@ -170,12 +170,14 @@ tasks (
 --   (task_queue, kind, visible_at) WHERE status = 'PENDING'
 --   (lease_expires_at)            WHERE status = 'LEASED'
 
--- Durable timers (M4).
+-- Durable timers (M4). A scan index only: history (TimerFired/TimerCanceled) is the source of truth,
+-- and every status change happens in the same transaction as the matching event.
 timers (
-  workflow_id  text NOT NULL,
-  timer_seq    bigint NOT NULL,
-  fire_at      timestamptz NOT NULL,
-  status       text NOT NULL,                     -- PENDING | FIRED | CANCELED
+  workflow_id       text NOT NULL REFERENCES workflow_executions,
+  timer_seq         bigint NOT NULL,
+  started_event_seq bigint NOT NULL,              -- seq of the TimerStarted event
+  fire_at           timestamptz NOT NULL,         -- TimerStarted's DB time + duration
+  status            text NOT NULL,                -- PENDING | FIRED | CANCELED (also CANCELED when the workflow closes)
   PRIMARY KEY (workflow_id, timer_seq)
 )  -- index (fire_at) WHERE status = 'PENDING'
 
@@ -210,8 +212,10 @@ event_outbox (
 | `ActivityTaskCompleted` | scheduled seq, result, attempt | final success |
 | `ActivityTaskFailed` | scheduled seq, failure, attempt | retries exhausted or non-retryable error |
 | `ActivityTaskTimedOut` | scheduled seq, timeout type | schedule-to-close exceeded |
-| `TimerStarted` / `TimerFired` / `TimerCanceled` | timer seq, fire_at | M4 |
-| `SignalReceived` | name, payload | M4 |
+| `TimerStarted` | timer seq, duration | `StartTimer` command (fire time = this event's DB time + duration) |
+| `TimerFired` | timer seq | the timer firer found it due |
+| `TimerCanceled` | timer seq | `CancelTimer` command |
+| `SignalReceived` | name, payload, optional client request id | signal API call |
 | `WorkflowExecutionCompleted` / `Failed` / `Canceled` | result / failure | terminal command |
 
 **Intermediate activity attempts are not history events.** Failed attempts that will be retried are tracked in the `tasks` row (`attempt`, `last_failure`), and only the final outcome lands in history. This is what Temporal does: a flaky activity retried 50 times would otherwise bloat the history that every workflow task replays. Attempt details stay visible through the API and metrics.
@@ -227,8 +231,8 @@ event_outbox (
 | `POST` | `/workflows` | Body `{workflowId?, workflowType, taskQueue, input}`. Returns `201` with the execution. **Idempotent:** if `workflowId` already exists with the same type and queue, it returns `200` with the existing execution, so clients can safely retry a start after a network timeout. The same id with a different type or queue is `409`. |
 | `GET` | `/workflows/{id}` | Status, result/failure and timestamps. `404` if unknown. |
 | `GET` | `/workflows/{id}/history` | Full event list (debugging, demo, tests). |
-| `POST` | `/workflows/{id}/signals/{name}` | M4. Appends `SignalReceived` and schedules a workflow task. `409` if the workflow is closed. |
-| `POST` | `/workflows/{id}/cancel` | M4 (stretch). |
+| `POST` | `/workflows/{id}/signals/{name}` | M4. Optional JSON body = payload. Appends `SignalReceived` and wakes the workflow. `202` when recorded. **Idempotent with an `Idempotency-Key` header:** a retry whose key is already in history records nothing and returns `200`. `409` if the workflow is closed, `404` if unknown. |
+| `POST` | `/workflows/{id}/cancel` | M4 stretch, not built yet. |
 
 Errors use RFC 9457 `application/problem+json` (Spring's `ProblemDetail`).
 
@@ -250,7 +254,7 @@ service WorkerService {
 - **Long polling.** A `Poll*` call blocks up to 30s (configurable) until a task is available, then returns an empty response. That gives near-instant dispatch without a push channel and without workers hammering the DB. M2 implements the wait as a DB re-check loop with short backoff. M6 may add Postgres `LISTEN/NOTIFY` to wake pollers instantly. Before every lease attempt the loop checks whether the caller is still connected (gRPC context cancellation). Otherwise a worker that died mid-poll would leave a "ghost" poll that leases the next task to nobody, and the task would wait out a whole lease timeout.
 - **Task token.** An opaque `bytes` field that encodes `(task_id, lease_token)`. Every `Complete`/`Fail`/`Heartbeat` must present it.
 - **History is sent with JSON attributes** (`HistoryEvent{seq, event_type, timestamp, attributes_json}`), the engine's canonical event encoding, so the 12 event schemas aren't duplicated in proto. **Commands are fully typed protobuf**, because they are input the engine must validate. Payloads must be valid JSON (`json/plain`), checked at the gRPC boundary.
-- **Commands** (in `CompleteWorkflowTaskRequest`): `oneof { ScheduleActivity{seq, activity_type, input, task_queue, options}, StartTimer{seq, duration}, CancelTimer{seq}, CompleteWorkflow{result}, FailWorkflow{failure} }`.
+- **Commands** (in `CompleteWorkflowTaskRequest`): `oneof { ScheduleActivity{seq, activity_type, input, task_queue, options}, StartTimer{seq, duration}, CancelTimer{seq}, CompleteWorkflow{result}, FailWorkflow{failure} }`. A `CancelTimer` for a timer that fired while the workflow task was in flight is accepted and records nothing (it lost the race; see §6.8). Cancelling a timer that never started is `INVALID_ARGUMENT`.
 - **Payloads** are `{bytes data; string encoding}` with `encoding = "json/plain"` by default, so SDKs stay free to add other codecs later.
 - **Errors** use gRPC status codes: `NOT_FOUND` for an unknown task, `FAILED_PRECONDITION` for a stale lease (the worker should drop the task), `INVALID_ARGUMENT` for a malformed command.
 - **Workers retry reports.** A `Complete*`/`Fail*` call that fails with `UNAVAILABLE` (e.g. the engine is restarting) is retried for up to 30s. This is safe because reports are fenced: if an earlier try committed and only the response was lost, the retry is rejected with `FAILED_PRECONDITION` and dropped. Without it, an activity that finishes during an engine restart loses its result and runs again after its lease expires.
@@ -320,13 +324,24 @@ except ActivityError:
     raise
 ```
 
-Compensations are ordinary activities, so they get the same retries and crash safety. *Alternative:* engine-level compensation declared per step (the Step Functions style). That would be needed for a DSL engine but is redundant here.
+Compensations are ordinary activities, so they get the same retries and crash safety. The list of registered compensations needs no persistence: replay rebuilds it by re-running the same `add_compensation` calls, and finished compensations return their recorded results. Compensations run newest-first. One that fails for good does **not** stop the rest (an un-refunded charge would be worse than a reported failure); the failures are raised together afterwards (`CompensationFailedException` in the Java testkit). *Alternative:* engine-level compensation declared per step (the Step Functions style). That would be needed for a DSL engine but is redundant here.
 
 ### 6.7 Durable timers (M4)
-`workflow.sleep(timedelta(days=1))` emits `StartTimer`. The engine appends `TimerStarted` and inserts a `timers` row. The **timer firer** scanner (`SKIP LOCKED`, any node) finds due timers, appends `TimerFired` and schedules a workflow task. While a timer is pending, nothing runs in memory, so a 30-day sleep survives every restart. Firing precision is bounded by the scan interval (default 1s), which is documented and acceptable for workflow-scale delays.
+`workflow.sleep(timedelta(days=1))` emits `StartTimer`. The engine appends `TimerStarted` and inserts a `timers` row in the same transaction. `TimerStarted` records the *duration*, not an absolute time: the fire time is the event's database timestamp plus the duration, so deciders stay free of clocks and the fire time still follows from history.
+
+The **timer firer** runs on every node. It reads due `PENDING` rows *without locks*, then fires each in its own transition under the workflow lock: `TimerFired` + a workflow task (or the follow-up rule of §6.2 if one is in flight). Firing is idempotent: if the timer is no longer open (another node fired it, it was cancelled, the workflow closed), the decider returns nothing, and the reducer would reject a second `TimerFired` anyway. That is why the scan needs no `SKIP LOCKED`, and locking the timer row first would break the workflow-row-first lock order (§4.2). This is the same pattern as the lease reaper.
+
+While a timer is pending, nothing runs in memory, so a 30-day sleep survives every restart, and a timer that comes due while no node is running fires on the first scan after one starts. Closing a workflow cancels its pending timer rows. Firing precision is bounded by the scan interval (`conductor.timers.interval`, default 1s), which is acceptable for workflow-scale delays.
 
 ### 6.8 Human approval / signals (M4)
-`POST /signals/approve` appends `SignalReceived` and schedules a workflow task. In the SDK, `await workflow.wait_for_signal("approve", timeout=timedelta(hours=24))` resolves if a matching `SignalReceived` exists in history at or after the wait point. Otherwise it emits a `StartTimer` for the timeout and suspends. Whichever event is recorded first wins, so the result is deterministic on every replay. Signals that arrive before the workflow waits for them are buffered in history and not lost.
+`POST /signals/approve` appends `SignalReceived` and wakes the workflow. Signals that arrive before the workflow waits for them are buffered in history and not lost. Successive waits for the same name consume signals in history order.
+
+`wait_for_signal("approve", timeout=timedelta(hours=24))` resolves deterministically:
+- **The race is decided by history order**, never by when the code runs: the next unconsumed matching signal wins if it is recorded before the timeout's `TimerFired`, otherwise the wait times out. A run that sees neither just blocks without committing to an outcome, so every replay of the same history makes the same choice. This holds even for a signal recorded *before* `TimerStarted` (it arrived while the task that started the timer was in flight).
+- **The wait always claims a seq for its timeout timer**, even when the signal is already there and no timer is started. Otherwise the seqs of later steps would depend on *when* the signal arrived, and a replay after a late signal would number the next activity differently from the original run.
+- When the signal wins and the timer is still pending, the SDK emits `CancelTimer`, so the timeout doesn't wake the workflow later. If the timer fires while that task is in flight, the engine drops the cancel (§5.2); replay sees `TimerFired` after the signal and never sends it again.
+
+`ReplayVerifier` (testkit) checks this directly: it re-runs the workflow on every past workflow task's history prefix and requires exactly the commands that were recorded.
 
 ### 6.9 Failure model and how it is tested (M3)
 The engine's claims are tested by killing things, not by reasoning alone:
@@ -420,7 +435,7 @@ Every milestone is built test-first, ends with `.\mvnw.cmd verify` (and `pytest`
 - [ ] Signals REST endpoint plus `SignalReceived`. Tests cover a signal before the wait (buffered), a signal after the wait, and a signal to a closed workflow (409).
 - [ ] Wait-for-signal with timeout: both race outcomes are deterministic on replay.
 - [ ] Saga helper in the testkit. Test: step 3 fails → compensations 2 and 1 run in reverse order, each retried on failure.
-- [ ] (Stretch) workflow cancellation.
+- [ ] (Stretch, not built) workflow cancellation.
 
 ### M5: Python SDK and AI research-agent demo
 - [ ] `sdk-python` package: decorators, deterministic replay driver, worker, client, `Saga`, `wait_for_signal`, `sleep`, heartbeats.

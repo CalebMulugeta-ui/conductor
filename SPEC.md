@@ -181,13 +181,13 @@ timers (
   PRIMARY KEY (workflow_id, timer_seq)
 )  -- index (fire_at) WHERE status = 'PENDING'
 
--- Transactional outbox for Kafka (M6).
+-- Transactional outbox for Kafka (M6, §4.4). One row per appended event, written in the same transaction.
+-- A pointer, not a copy: the relay joins workflow_events. Deleted once Kafka acknowledges, so the table
+-- holds only the unpublished backlog.
 event_outbox (
-  id           bigserial PRIMARY KEY,
+  id           bigserial PRIMARY KEY,               -- publish order; within a workflow it follows seq
   workflow_id  text NOT NULL,
-  seq          bigint NOT NULL,
-  payload      jsonb NOT NULL,
-  published_at timestamptz
+  seq          bigint NOT NULL
 )
 ```
 
@@ -196,7 +196,7 @@ event_outbox (
 - **`jsonb` for event attributes, not protobuf bytes.** History stays readable and queryable in `psql` (`attributes->>'activityType'`), which matters a lot while debugging. The cost is larger rows. The schema is enforced in Java by typed event records.
 - **The queue in Postgres, not in Kafka or Redis.** Tasks must be created *in the same transaction* as the events that cause them. If the queue lived elsewhere, we'd need two-phase commit or an outbox just to enqueue work, which is exactly the dual-write bug durable engines exist to avoid. `FOR UPDATE SKIP LOCKED` lets many pollers dequeue concurrently without blocking each other. Kafka is used only for *publishing* events to outside consumers (M6), via an outbox.
 - **One transition primitive: decide, then evolve.** `EventStore.transition(workflowId, decider)` locks the execution row, replays history into `WorkflowState`, asks the decider (a function `state → new events`) what happens next, validates each new event by applying it to the state (`WorkflowState.apply` throws on an illegal transition), then inserts the events, creates the tasks they imply and updates the projection. Every feature (task completion, timers, signals) is a new decider, not a new write path.
-- **Lock ordering.** Transitions lock the workflow row first, then any task row (inside the decider). The one exception is workflow-task polling, which must find a task first (`SKIP LOCKED`) and then lock its workflow. That can't deadlock, because nothing holding a workflow lock waits on a `PENDING` workflow-task row: fenced operations only match `LEASED` rows, and a new workflow task is only inserted when none is open. The lease reaper scans without locks and re-checks each row under the workflow lock, so it follows the normal order.
+- **Lock ordering.** Transitions lock the workflow row first, then any task row (inside the decider). The one exception is workflow-task polling, which must find a task first (`SKIP LOCKED`) and then lock its workflow. That can't deadlock, because nothing holding a workflow lock waits on a `PENDING` workflow-task row: fenced operations only match `LEASED` rows, and a new workflow task is only inserted when none is open. The lease reaper and timer firer scan without locks and re-check each row under the workflow lock, so they follow the normal order. They take that lock with `SKIP LOCKED` (`EventStore.tryTransition`): a workflow another node is already handling is skipped until the next pass instead of waited for (§6.10).
 - **A row lock on `workflow_executions` per transition (pessimistic).** Every transition begins with `SELECT … FOR UPDATE` on the execution row, so transitions for one workflow are serialized while different workflows run fully in parallel. *Alternative:* optimistic concurrency with a `version` column and retry on conflict. That is better under low contention but needs retry loops everywhere. Per-workflow contention is low and the lock is held for milliseconds, so the simpler pessimistic version wins. The `(workflow_id, seq)` primary key is a second safety net: a bug that tried to write a duplicate event would fail loudly instead of forking history.
 
 ### 4.3 History event types
@@ -219,6 +219,23 @@ event_outbox (
 | `WorkflowExecutionCompleted` / `Failed` / `Canceled` | result / failure | terminal command |
 
 **Intermediate activity attempts are not history events.** Failed attempts that will be retried are tracked in the `tasks` row (`attempt`, `last_failure`), and only the final outcome lands in history. This is what Temporal does: a flaky activity retried 50 times would otherwise bloat the history that every workflow task replays. Attempt details stay visible through the API and metrics.
+
+### 4.4 Transactional outbox and the Kafka event stream (M6)
+Outside systems (analytics, audit, a UI) can follow workflow history on the Kafka topic `conductor.workflow-events` instead of polling the REST API.
+
+- **The dual-write problem.** A transition can't commit to Postgres *and* Kafka atomically. Publishing after the commit loses the event if the node dies in between; publishing before it can announce a transition that then rolls back. So every transition also inserts one `event_outbox` row per event **in the same transaction**, and a relay publishes those rows afterwards. Committed means it will be published; rolled back means it never existed.
+- **The write is unconditional.** Every node writes outbox rows, whatever its configuration. `conductor.outbox.enabled` only decides whether a node runs the relay. An earlier version gated the write too, and a node configured without it (in production, an old pod during the rollout that turns the outbox on) silently committed events that were never published. The full test suite caught it.
+- **The relay** (every node runs one if enabled) publishes in batches; each batch is one transaction:
+  1. `pg_try_advisory_xact_lock(key)`: if another node holds it, do nothing this pass. One relay at a time, cluster-wide, with no leader election: the lock dies with its holder's connection, so a crashed relay is replaced on any other node's next pass.
+  2. Read the oldest rows in `id` order (joined to `workflow_events`).
+  3. Publish and wait for the broker's acknowledgement (`acks=all`).
+  4. Delete the rows and commit.
+  A failure anywhere before the commit leaves the rows for the next pass. **Delivery is at-least-once**: a batch the broker partly acknowledged is sent again whole, so consumers must deduplicate on `(workflowId, seq)`.
+- **Per-workflow order.** Records are keyed by `workflow_id`, and Kafka orders records within a partition, so one workflow's events land in one partition in order. Upstream of Kafka: transitions on one workflow are serialized by its row lock, so event *n+1*'s outbox row is only inserted after event *n*'s transaction committed. Within a workflow, ids grow with seq, and publishing in id order preserves it. The single relay matters for the same reason: two relays sending different batches concurrently could let event 6 overtake event 5. The producer runs with `enable.idempotence=true`, so its own retries can't duplicate or reorder records within a partition.
+- **Why delete rows instead of tracking "highest id published".** Ids are assigned at insert time, but transactions commit in any order: a transaction holding id 10 can commit after id 11 was already published. A cursor would skip id 10 forever. With deletion, "unpublished" simply means "still in the table". `OutboxIT.rowsThatCommitAfterLaterRowsWerePublishedAreStillPublished` fails against a cursor-based relay.
+- **Why a pointer, not a payload copy.** The event row is written in the same transaction anyway; copying it would double the hot-path writes. The relay pays a primary-key join instead.
+- **Message:** key = workflow id, value = `{"workflowId", "seq", "eventType", "timestamp", "attributes"}`, the same shape as the REST history.
+- **Alternatives:** log-based change data capture (Debezium reading the Postgres WAL) avoids the extra row and the polling, but adds Kafka Connect and replication-slot operations. Publishing straight from the request thread has the dual-write problem. A relay per hash range of `workflow_id` (each with its own advisory lock) would scale publishing past one node; not needed at this size (§10).
 
 ---
 
@@ -251,7 +268,7 @@ service WorkerService {
 }
 ```
 
-- **Long polling.** A `Poll*` call blocks up to 30s (configurable) until a task is available, then returns an empty response. That gives near-instant dispatch without a push channel and without workers hammering the DB. M2 implements the wait as a DB re-check loop with short backoff. M6 may add Postgres `LISTEN/NOTIFY` to wake pollers instantly. Before every lease attempt the loop checks whether the caller is still connected (gRPC context cancellation). Otherwise a worker that died mid-poll would leave a "ghost" poll that leases the next task to nobody, and the task would wait out a whole lease timeout.
+- **Long polling.** A `Poll*` call blocks up to 30s (configurable) until a task is available, then returns an empty response. That gives near-instant dispatch without a push channel and without workers hammering the DB. A waiting poll is woken when new work commits on its queue: by an in-memory signal for work committed on the same node, and by Postgres `LISTEN/NOTIFY` for work committed on another node (M6). The transaction that creates a task runs `pg_notify('conductor_tasks', 'KIND/queue')`, which Postgres delivers only on commit; each node `LISTEN`s on one dedicated connection and wakes its local polls. A periodic re-check (1s) is the backstop for a missed notification, e.g. while the listener reconnects (it then wakes every poll once). Measured in `docs/benchmarks.md`: cross-node dispatch p50 drops from 989.9 ms (re-check only) to 12.5 ms. Before every lease attempt the loop checks whether the caller is still connected (gRPC context cancellation). Otherwise a worker that died mid-poll would leave a "ghost" poll that leases the next task to nobody, and the task would wait out a whole lease timeout.
 - **Task token.** An opaque `bytes` field that encodes `(task_id, lease_token)`. Every `Complete`/`Fail`/`Heartbeat` must present it.
 - **History is sent with JSON attributes** (`HistoryEvent{seq, event_type, timestamp, attributes_json}`), the engine's canonical event encoding, so the 12 event schemas aren't duplicated in proto. **Commands are fully typed protobuf**, because they are input the engine must validate. Payloads must be valid JSON (`json/plain`), checked at the gRPC boundary.
 - **Commands** (in `CompleteWorkflowTaskRequest`): `oneof { ScheduleActivity{seq, activity_type, input, task_queue, options}, StartTimer{seq, duration}, CancelTimer{seq}, CompleteWorkflow{result}, FailWorkflow{failure} }`. A `CancelTimer` for a timer that fired while the workflow task was in flight is accepted and records nothing (it lost the race; see §6.8). Cancelling a timer that never started is `INVALID_ARGUMENT`.
@@ -280,7 +297,7 @@ A workflow has **at most one outstanding workflow task** (`workflow_task_open`).
 - A heartbeat extends `lease_expires_at` and may store `heartbeat_details`, so a retried activity can resume from its last checkpoint.
 - An activity lease also records `attempt_deadline = start + start_to_close`. Heartbeats extend the lease but never past that deadline or the schedule-to-close deadline, and a heartbeat that arrives after the lease expired is refused.
 - **Completion is fenced:** `SELECT … FOR UPDATE WHERE task_id = ? AND lease_token = ? AND status = 'LEASED'`, under the workflow lock. Zero rows updated means the lease was lost (the worker was presumed dead and the task re-leased), so the engine rejects the call with `FAILED_PRECONDITION`. This is the mechanism that stops a "zombie" worker, one that was only slow, from completing a task twice.
-- The **lease reaper** (a background scanner on every node, `SKIP LOCKED` so nodes don't collide) finds `LEASED` tasks whose `lease_expires_at < now()`:
+- The **lease reaper** (a background scanner on every node; it takes each workflow's lock with `SKIP LOCKED`, so nodes split the work instead of queueing on each other, §6.10) finds `LEASED` tasks whose `lease_expires_at < now()`:
   - Activity task: treated as a timeout failure and handed to the retry policy (§6.4).
   - Workflow task: append `WorkflowTaskTimedOut` and reschedule it as a new task row. Replay makes this safe.
 - Why the token matters: a timed-out *workflow* task gets a new row, so a stale token already fails the `status = 'LEASED'` check. An *activity* retry reuses the same row, which is `LEASED` again by the next attempt, so the lease token is the only thing that separates a zombie attempt-1 worker from the attempt-2 worker. The integration test `zombieWorkerFromAnEarlierAttemptCannotCompleteTheRetry` fails if the token check is removed.
@@ -351,12 +368,27 @@ The engine's claims are tested by killing things, not by reasoning alone:
 | Worker dies holding a workflow task | testkit `FaultInjector` at `WORKFLOW_TASK_RECEIVED`: the worker drops its connection without reporting | the lease expires, `WorkflowTaskTimedOut`, another worker replays; completed activities are not re-run |
 | Worker dies before running an activity | `ACTIVITY_RECEIVED` | lease expires, retry as attempt 2 |
 | Worker dies after the side effect, before reporting | `ACTIVITY_EXECUTED` | the activity runs again (at-least-once); the stable idempotency key lets the downstream system deduplicate |
+| One of three engine nodes dies for good (M6) | `MultiNodeIT`: three engine JVMs, the victim's activities frozen after their side effect so work is provably in flight through it, then SIGKILL; it is never restarted | the survivors' reaper expires the orphaned leases and their workers run the retries; every workflow completes exactly once and every event still reaches Kafka |
 | Engine node dies | the engine runs as a separate JVM, killed with `destroyForcibly()` (SIGKILL / TerminateProcess), then restarted on the same database | uncommitted transactions roll back; leases granted before the crash stay valid (they live in Postgres, not in the node); workers reconnect and resume |
 | Code changed under a running workflow | worker deployed with different code | `NonDeterminismError`, workflow blocked until fixed code is deployed |
 
 The engine is killed as a *process*, not by closing a Spring context, because a context close is a graceful shutdown: in-flight calls finish and nothing is lost, which is exactly the case that doesn't need testing.
 
 The **chaos test** runs 200 workflows while workers crash with 3% probability at every fault point and the engine is killed three times (once while workflows are still being started). Its oracle is `HistoryInvariants` in `conductor-core`, which re-derives the history rules (contiguous seqs, one start, one terminal event, command batches, one open workflow task, one outcome per activity) *without* using the `WorkflowState` reducer, then also replays with the reducer. An oracle that only reused the reducer would share its bugs, because the engine already validated every event with it before writing.
+
+### 6.10 Running several engine nodes (M6)
+Engine nodes keep no state of their own. Everything they coordinate through is in Postgres, so adding a node needs no membership protocol and no leader election:
+
+| Concern | Mechanism | Tested by |
+|---|---|---|
+| Two nodes dispatching the same task | `FOR UPDATE SKIP LOCKED` dequeue + lease in one transaction; every report fenced by the lease token | `MultiNodeIT.noTaskIsDispatchedTwiceAcrossThreeNodes`: with no faults, every activity runs exactly once across 3 nodes (without `SKIP LOCKED`, activities ran up to 9 times) |
+| Two nodes changing one workflow | the workflow row lock (`FOR UPDATE`) around every transition; unique `(workflow_id, seq)` | `EventStoreIT`, the chaos test |
+| Background scanners (lease reaper, timer firer) on N nodes | each item re-checked under the workflow lock, so a duplicate is harmless; the lock taken with `SKIP LOCKED`, so nodes split the due list instead of walking it in lockstep, each replaying histories only to find the work done | `ScannerSkipLockedIT`; `MultiNodeIT` asserts each timer fires exactly once with 3 nodes' firers racing |
+| A node dies | its leases, timers and outbox rows live in Postgres; the survivors' reaper expires its leases | `MultiNodeIT.killingANodeLosesNothing` |
+| Work committed on node A, poll waiting on node B | `LISTEN/NOTIFY` (§5.2) | `CrossNodeWakeupIT` (30 s re-check, so the fallback can't mask a missing wake-up) |
+| Event order on Kafka with N relays | one relay at a time via an advisory lock (§4.4) | `OutboxIT`, `MultiNodeIT` (consumes the topic) |
+
+Clients and workers reach nodes through any load balancer. A request that fails on a dead node is retried on another: starts are idempotent on `workflowId`, signals on `Idempotency-Key`, and worker reports are fenced.
 
 ---
 
@@ -406,7 +438,10 @@ The **chaos test** runs 200 workflows while workers crash with 3% probability at
 | Unbounded history size | Large rows and slow replay | Continue-as-new |
 | No code versioning | Changing workflow code breaks in-flight replays | `workflow.patched("id")` branching |
 | Single Postgres primary | Write throughput ceiling, a single point of failure | Shard by `workflow_id`, Multi-AZ failover |
-| Polling-based dispatch | Some idle DB load | `LISTEN/NOTIFY` or a matching service |
+| Queue in Postgres, polls re-check every second | Some idle DB load per waiting poll (wake-ups themselves are pushed via `LISTEN/NOTIFY`) | A matching service holding polls in memory (Temporal) |
+| `NOTIFY` takes a database-wide lock at commit | Serializes the commits of transactions that create tasks; may cap throughput (not yet measured, M9) | Batch or coalesce notifications; turn it off (`conductor.poll.listen-notify=false`) and accept re-check latency |
+| One outbox relay at a time | Kafka publish throughput is one node's | A relay per hash range of `workflow_id`, each with its own advisory lock |
+| Outbox rows are written even when no node runs a relay | The backlog grows without bound | Run a relay, or alert on the backlog (M7 metric) |
 
 ---
 

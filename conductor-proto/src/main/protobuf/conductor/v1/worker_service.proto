@@ -82,6 +82,17 @@ message ScheduleActivityCommand {
   ActivityOptions options = 5;
 }
 
+// A durable timer (SPEC §6.7). timer_seq comes from the same SDK counter as activity_seq.
+message StartTimerCommand {
+  int64 timer_seq = 1;
+  google.protobuf.Duration duration = 2;   // must be positive
+}
+
+// Cancelling a timer that already fired is accepted and records nothing (it lost the race).
+message CancelTimerCommand {
+  int64 timer_seq = 1;
+}
+
 message CompleteWorkflowCommand {
   Payload result = 1;
 }
@@ -95,6 +106,8 @@ message Command {
     ScheduleActivityCommand schedule_activity = 1;
     CompleteWorkflowCommand complete_workflow = 2;
     FailWorkflowCommand fail_workflow = 3;
+    StartTimerCommand start_timer = 4;
+    CancelTimerCommand cancel_timer = 5;
   }
 }
 

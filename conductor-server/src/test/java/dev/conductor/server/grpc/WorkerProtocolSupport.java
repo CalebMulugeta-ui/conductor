@@ -44,7 +44,8 @@ import org.springframework.jdbc.core.simple.JdbcClient;
         "conductor.poll.recheck-interval=1s",
         "conductor.workflow-task.timeout=1s",
         "conductor.workflow-task.retry-initial-interval=200ms",
-        "conductor.reaper.interval=50ms"})
+        "conductor.reaper.interval=50ms",
+        "conductor.timers.interval=50ms"})
 @Import(PostgresTestcontainer.class)
 abstract class WorkerProtocolSupport {
 

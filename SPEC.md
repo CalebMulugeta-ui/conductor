@@ -247,12 +247,13 @@ service WorkerService {
 }
 ```
 
-- **Long polling.** A `Poll*` call blocks up to 30s (configurable) until a task is available, then returns an empty response. That gives near-instant dispatch without a push channel and without workers hammering the DB. M2 implements the wait as a DB re-check loop with short backoff. M6 may add Postgres `LISTEN/NOTIFY` to wake pollers instantly.
+- **Long polling.** A `Poll*` call blocks up to 30s (configurable) until a task is available, then returns an empty response. That gives near-instant dispatch without a push channel and without workers hammering the DB. M2 implements the wait as a DB re-check loop with short backoff. M6 may add Postgres `LISTEN/NOTIFY` to wake pollers instantly. Before every lease attempt the loop checks whether the caller is still connected (gRPC context cancellation). Otherwise a worker that died mid-poll would leave a "ghost" poll that leases the next task to nobody, and the task would wait out a whole lease timeout.
 - **Task token.** An opaque `bytes` field that encodes `(task_id, lease_token)`. Every `Complete`/`Fail`/`Heartbeat` must present it.
 - **History is sent with JSON attributes** (`HistoryEvent{seq, event_type, timestamp, attributes_json}`), the engine's canonical event encoding, so the 12 event schemas aren't duplicated in proto. **Commands are fully typed protobuf**, because they are input the engine must validate. Payloads must be valid JSON (`json/plain`), checked at the gRPC boundary.
 - **Commands** (in `CompleteWorkflowTaskRequest`): `oneof { ScheduleActivity{seq, activity_type, input, task_queue, options}, StartTimer{seq, duration}, CancelTimer{seq}, CompleteWorkflow{result}, FailWorkflow{failure} }`.
 - **Payloads** are `{bytes data; string encoding}` with `encoding = "json/plain"` by default, so SDKs stay free to add other codecs later.
 - **Errors** use gRPC status codes: `NOT_FOUND` for an unknown task, `FAILED_PRECONDITION` for a stale lease (the worker should drop the task), `INVALID_ARGUMENT` for a malformed command.
+- **Workers retry reports.** A `Complete*`/`Fail*` call that fails with `UNAVAILABLE` (e.g. the engine is restarting) is retried for up to 30s. This is safe because reports are fenced: if an earlier try committed and only the response was lost, the retry is rejected with `FAILED_PRECONDITION` and dropped. Without it, an activity that finishes during an engine restart loses its result and runs again after its lease expires.
 - **Why gRPC for workers and REST for clients:** the worker protocol is high-frequency, internal and polyglot, and benefits from strict schemas, generated stubs, HTTP/2 multiplexing and deadlines. The public API benefits from being `curl`-able and browser-friendly.
 
 ---
@@ -299,6 +300,12 @@ A workflow has **at most one outstanding workflow task** (`workflow_task_open`).
 ### 6.5 Determinism and replay validation
 On each workflow task the SDK replays from event 1. Each command the code emits during replay must match the recorded event at the same seq (same command type and same activity type/timer). A mismatch raises `NonDeterminismError`, the SDK reports `FailWorkflowTask`, and the workflow stays blocked (it is not silently corrupted) until fixed code is deployed. The engine checks command validity too: no scheduling an already-scheduled seq, no commands after a terminal command.
 
+The testkit (M3) and the Python SDK (M5) check two things:
+- **Same step at the same seq.** If history recorded activity type `charge` at activitySeq 1 and the code now calls `refund`, that is non-determinism.
+- **Every recorded step is still reached.** If the code finishes (or blocks) before reaching an activitySeq that history already has, it took a different path.
+
+Only the activity *type* is compared, not its input (Temporal does the same): inputs are usually built from recorded results, and comparing them would block harmless fixes to in-flight workflows. `NonDeterminismError` is an `Error`/`BaseException`, so workflow code's own `catch (Exception)` can't swallow it. The engine records `WorkflowTaskFailed{type: NonDeterminismError}` and retries the workflow task with the usual backoff, so the workflow resumes by itself once fixed code is deployed.
+
 ### 6.6 Sagas and compensation (M4)
 Sagas are an **SDK-level pattern, not an engine feature**, because workflow-as-code already provides control flow:
 
@@ -320,6 +327,21 @@ Compensations are ordinary activities, so they get the same retries and crash sa
 
 ### 6.8 Human approval / signals (M4)
 `POST /signals/approve` appends `SignalReceived` and schedules a workflow task. In the SDK, `await workflow.wait_for_signal("approve", timeout=timedelta(hours=24))` resolves if a matching `SignalReceived` exists in history at or after the wait point. Otherwise it emits a `StartTimer` for the timeout and suspends. Whichever event is recorded first wins, so the result is deterministic on every replay. Signals that arrive before the workflow waits for them are buffered in history and not lost.
+
+### 6.9 Failure model and how it is tested (M3)
+The engine's claims are tested by killing things, not by reasoning alone:
+
+| Fault | How it is injected | What must happen |
+|---|---|---|
+| Worker dies holding a workflow task | testkit `FaultInjector` at `WORKFLOW_TASK_RECEIVED`: the worker drops its connection without reporting | the lease expires, `WorkflowTaskTimedOut`, another worker replays; completed activities are not re-run |
+| Worker dies before running an activity | `ACTIVITY_RECEIVED` | lease expires, retry as attempt 2 |
+| Worker dies after the side effect, before reporting | `ACTIVITY_EXECUTED` | the activity runs again (at-least-once); the stable idempotency key lets the downstream system deduplicate |
+| Engine node dies | the engine runs as a separate JVM, killed with `destroyForcibly()` (SIGKILL / TerminateProcess), then restarted on the same database | uncommitted transactions roll back; leases granted before the crash stay valid (they live in Postgres, not in the node); workers reconnect and resume |
+| Code changed under a running workflow | worker deployed with different code | `NonDeterminismError`, workflow blocked until fixed code is deployed |
+
+The engine is killed as a *process*, not by closing a Spring context, because a context close is a graceful shutdown: in-flight calls finish and nothing is lost, which is exactly the case that doesn't need testing.
+
+The **chaos test** runs 200 workflows while workers crash with 3% probability at every fault point and the engine is killed three times (once while workflows are still being started). Its oracle is `HistoryInvariants` in `conductor-core`, which re-derives the history rules (contiguous seqs, one start, one terminal event, command batches, one open workflow task, one outcome per activity) *without* using the `WorkflowState` reducer, then also replays with the reducer. An oracle that only reused the reducer would share its bugs, because the engine already validated every event with it before writing.
 
 ---
 
@@ -388,7 +410,7 @@ Every milestone is built test-first, ends with `.\mvnw.cmd verify` (and `pytest`
 
 ### M3: Crash recovery, replay, fault injection
 - [ ] Replay with determinism checks in the testkit. A non-deterministic workflow yields `WorkflowTaskFailed` with a clear cause.
-- [ ] Fault-injection harness: kill workers mid-activity, mid-workflow-task and between side effect and completion. Restart the engine (stop and recreate the Spring context against the same DB).
+- [ ] Fault-injection harness: kill workers mid-activity, mid-workflow-task and between side effect and completion. Kill the engine process (SIGKILL / TerminateProcess, not a graceful shutdown) and restart it against the same DB.
 - [ ] **Chaos test:** run ≥200 workflows while randomly killing workers and restarting engine nodes. Assert that every workflow reaches `COMPLETED`, has exactly one `WorkflowExecutionCompleted`, has contiguous history seqs, and that a history invariant checker passes on all histories.
 - [ ] Activity side-effect counter demonstrates at-least-once execution and dedup via the idempotency key.
 - [ ] Recovery time (engine restart → workflows progressing again) is measured and logged, an input for M9.

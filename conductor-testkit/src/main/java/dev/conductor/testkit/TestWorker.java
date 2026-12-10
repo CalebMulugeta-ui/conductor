@@ -38,6 +38,8 @@ public final class TestWorker implements AutoCloseable {
     private final ExecutorService pollers = Executors.newVirtualThreadPerTaskExecutor();
     private final Duration pollDeadline;
     private volatile boolean running;
+    private volatile boolean crashed;
+    private volatile FaultInjector faults = FaultInjector.NONE;
 
     public TestWorker(String host, int port, String taskQueue) {
         this(host, port, taskQueue, Duration.ofSeconds(60));
@@ -60,6 +62,17 @@ public final class TestWorker implements AutoCloseable {
     public TestWorker registerActivity(String activityType, ActivityFunction function) {
         activities.put(activityType, function);
         return this;
+    }
+
+    /** Lets a test kill this worker at chosen points (M3 fault injection). Set before {@link #start}. */
+    public TestWorker withFaultInjector(FaultInjector faults) {
+        this.faults = faults;
+        return this;
+    }
+
+    /** True once the fault injector has killed this worker. */
+    public boolean crashed() {
+        return crashed;
     }
 
     public TestWorker start() {
@@ -111,6 +124,7 @@ public final class TestWorker implements AutoCloseable {
     }
 
     private void handleWorkflowTask(PollWorkflowTaskResponse task) {
+        maybeCrash(new FaultSite(FaultPoint.WORKFLOW_TASK_RECEIVED, task.getWorkflowId(), null, 0));
         WorkflowFunction function = workflows.get(task.getWorkflowType());
         if (function == null) {
             stub.failWorkflowTask(FailWorkflowTaskRequest.newBuilder().setTaskToken(task.getTaskToken())
@@ -151,6 +165,8 @@ public final class TestWorker implements AutoCloseable {
         String input = task.getInput().getData().isEmpty() ? null : task.getInput().getData().toString(StandardCharsets.UTF_8);
         String details = task.getHeartbeatDetails().getData().isEmpty()
                 ? null : task.getHeartbeatDetails().getData().toString(StandardCharsets.UTF_8);
+        maybeCrash(new FaultSite(FaultPoint.ACTIVITY_RECEIVED, task.getWorkflowId(), task.getActivityType(),
+                task.getAttempt()));
         try {
             if (function == null) {
                 throw new NonRetryableException("no activity registered for type " + task.getActivityType());
@@ -158,6 +174,8 @@ public final class TestWorker implements AutoCloseable {
             ActivityContext ctx = new ActivityContext(stub, task.getTaskToken(), task.getWorkflowId(),
                     task.getAttempt(), task.getIdempotencyKey(), details);
             String result = function.execute(ctx, input);
+            maybeCrash(new FaultSite(FaultPoint.ACTIVITY_EXECUTED, task.getWorkflowId(), task.getActivityType(),
+                    task.getAttempt()));
             CompleteActivityTaskRequest.Builder complete = CompleteActivityTaskRequest.newBuilder()
                     .setTaskToken(task.getTaskToken());
             if (result != null) {
@@ -186,8 +204,29 @@ public final class TestWorker implements AutoCloseable {
         return Failure.newBuilder().setType(type).setMessage(message).setNonRetryable(nonRetryable).build();
     }
 
-    /** Library code (not a test), so a short pause before retrying a failed poll is fine. */
-    private static void pauseAfterError(StatusRuntimeException e) {
+    /**
+     * Dies like a killed process: drops the connection and stops every poller without reporting anything,
+     * leaving its leases to expire. Doesn't wait for the other pollers (this runs on one of them).
+     */
+    private void maybeCrash(FaultSite site) {
+        if (faults.shouldCrash(site)) {
+            crashed = true;
+            running = false;
+            channel.shutdownNow();
+            pollers.shutdownNow();
+            throw new SimulatedCrash();
+        }
+    }
+
+    /**
+     * Library code (not a test), so a short pause before retrying a failed call is fine. UNAVAILABLE
+     * usually means the engine restarted: reset gRPC's reconnect backoff (which grows to minutes) so the
+     * worker reconnects as soon as the engine is back.
+     */
+    private void pauseAfterError(StatusRuntimeException e) {
+        if (e.getStatus().getCode() == Status.Code.UNAVAILABLE) {
+            channel.resetConnectBackoff();
+        }
         try {
             Thread.sleep(100);
         } catch (InterruptedException ie) {

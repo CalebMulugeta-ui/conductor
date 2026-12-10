@@ -381,7 +381,7 @@ Engine nodes keep no state of their own. Everything they coordinate through is i
 
 | Concern | Mechanism | Tested by |
 |---|---|---|
-| Two nodes dispatching the same task | `FOR UPDATE SKIP LOCKED` dequeue + lease in one transaction; every report fenced by the lease token | `MultiNodeIT.noTaskIsDispatchedTwiceAcrossThreeNodes`: with no faults, every activity runs exactly once across 3 nodes (without `SKIP LOCKED`, activities ran up to 9 times) |
+| Two nodes dispatching the same task | `FOR UPDATE SKIP LOCKED` dequeue + lease in one transaction; every report fenced by the lease token | `MultiNodeIT.noTaskIsDispatchedTwiceAcrossThreeNodes`: with no faults, every activity runs exactly once across 3 nodes (with the dequeue's `FOR UPDATE SKIP LOCKED` removed, activities ran up to 9 times) |
 | Two nodes changing one workflow | the workflow row lock (`FOR UPDATE`) around every transition; unique `(workflow_id, seq)` | `EventStoreIT`, the chaos test |
 | Background scanners (lease reaper, timer firer) on N nodes | each item re-checked under the workflow lock, so a duplicate is harmless; the lock taken with `SKIP LOCKED`, so nodes split the due list instead of walking it in lockstep, each replaying histories only to find the work done | `ScannerSkipLockedIT`; `MultiNodeIT` asserts each timer fires exactly once with 3 nodes' firers racing |
 | A node dies | its leases, timers and outbox rows live in Postgres; the survivors' reaper expires its leases | `MultiNodeIT.killingANodeLosesNothing` |

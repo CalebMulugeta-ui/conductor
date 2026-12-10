@@ -28,15 +28,16 @@ class GrpcServerShutdownIT {
     @Test
     void shuttingDownReleasesWaitingLongPollsPromptly() throws Exception {
         PostgreSQLContainer<?> db = PostgresTestcontainer.startedInstance();
+        // Command-line arguments, not builder.properties(): those are Spring's *default* properties, the lowest
+        // precedence, so application.yml's datasource (localhost:5433, the compose Postgres) silently won.
         ConfigurableApplicationContext app = new SpringApplicationBuilder(ConductorServerApplication.class)
                 .web(WebApplicationType.NONE)
-                .properties(
-                        "spring.datasource.url=" + db.getJdbcUrl(),
-                        "spring.datasource.username=" + db.getUsername(),
-                        "spring.datasource.password=" + db.getPassword(),
-                        "conductor.grpc.port=0",
-                        "conductor.poll.long-poll-timeout=30s")
-                .run();
+                .run(
+                        "--spring.datasource.url=" + db.getJdbcUrl(),
+                        "--spring.datasource.username=" + db.getUsername(),
+                        "--spring.datasource.password=" + db.getPassword(),
+                        "--conductor.grpc.port=0",
+                        "--conductor.poll.long-poll-timeout=30s");
         int port = app.getBean(GrpcServer.class).port();
         ManagedChannel channel = ManagedChannelBuilder.forAddress("localhost", port).usePlaintext().build();
         try {

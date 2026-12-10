@@ -16,7 +16,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8", "grpcio-tools>=1.86.0"]
 # Only needed for the demo's opt-in real LLM mode (costs money; the default is a deterministic mock).
-claude = ["anthropic>=0.40"]
+claude = ["anthropic>=2.19"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -26,6 +26,7 @@ conductor = ["py.typed", "v1/*.pyi"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]  # so tests can import examples/
 markers = [
     "integration: needs a running engine (docker compose up); skipped if unreachable unless CONDUCTOR_REQUIRE_ENGINE=1",
 ]

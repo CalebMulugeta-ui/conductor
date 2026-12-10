@@ -13,6 +13,7 @@ import dev.conductor.core.history.WorkflowTaskFailed;
 import dev.conductor.core.history.WorkflowTaskStarted;
 import dev.conductor.core.history.WorkflowTaskTimedOut;
 import dev.conductor.proto.v1.ActivityOptions;
+import dev.conductor.server.KafkaTestcontainer;
 import dev.conductor.server.PostgresTestcontainer;
 import dev.conductor.server.ReplayCheck;
 import dev.conductor.testkit.TestWorker;
@@ -31,6 +32,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -38,6 +40,9 @@ import org.junit.jupiter.api.Test;
  * database is the only thing they coordinate through (SKIP LOCKED leases, the workflow row lock, fencing
  * tokens). Workers are spread across the nodes, so every node's pollers compete for the same rows, and every
  * node's lease reaper and timer firer scan the same tables.
+ *
+ * <p>Every node also runs the outbox relay to a real Kafka broker. Both tests end by reading the topic like
+ * a downstream consumer and checking that every committed event arrived, in per-workflow order.
  */
 class MultiNodeIT {
 
@@ -47,8 +52,9 @@ class MultiNodeIT {
     private static final int[] ACTIVITY_SEQS = {1, 3, 4};
 
     private final String queue = "multi-" + UUID.randomUUID();
+    private final String topic = "workflow-events-" + UUID.randomUUID();
     private final List<EngineProcess> nodes = IntStream.range(0, NODES)
-            .mapToObj(i -> new EngineProcess(PostgresTestcontainer.startedInstance(), ChaosSettings.ENGINE))
+            .mapToObj(i -> new EngineProcess(PostgresTestcontainer.startedInstance(), engineSettings()))
             .toList();
     private final WorkflowDb db = new WorkflowDb(PostgresTestcontainer.startedInstance());
     private final List<TestWorker> workers = new CopyOnWriteArrayList<>();
@@ -60,6 +66,11 @@ class MultiNodeIT {
     private final Map<String, String> ledger = new ConcurrentHashMap<>();
 
     private record Execution(String key, int attempt, int node) {
+    }
+
+    @BeforeEach
+    void createTopic() {
+        KafkaTestcontainer.createTopic(topic, 3);
     }
 
     @AfterEach
@@ -104,6 +115,7 @@ class MultiNodeIT {
             assertThat(count(history, WorkflowTaskTimedOut.class) + count(history, WorkflowTaskFailed.class))
                     .as("no workflow task of %s lost or failed", id).isZero();
         }
+        assertEveryEventWasPublishedInPerWorkflowOrder();
     }
 
     /**
@@ -154,9 +166,46 @@ class MultiNodeIT {
         assertThat(inFlightAtKill).as("work in flight on the dead node was retried on a survivor")
                 .allSatisfy(key -> assertThat(executions).anyMatch(e ->
                         e.key().equals(key) && e.node() != victim && e.attempt() >= 2));
+        assertEveryEventWasPublishedInPerWorkflowOrder();
     }
 
     // ---------- helpers ----------
+
+    private Map<String, String> engineSettings() {
+        Map<String, String> settings = new HashMap<>(ChaosSettings.ENGINE);
+        settings.put("conductor.outbox.enabled", "true");
+        settings.put("conductor.outbox.bootstrap-servers", KafkaTestcontainer.bootstrapServers());
+        settings.put("conductor.outbox.topic", topic);
+        settings.put("conductor.outbox.interval", "100ms");
+        return settings;
+    }
+
+    /**
+     * Reads the topic as a consumer would and checks the outbox guarantee (SPEC §4.4): every committed event
+     * is published, at least once; a workflow's events share one partition (keyed by workflow id); and after
+     * deduplicating on (workflowId, seq), each workflow's events arrive in seq order. A node killed mid-publish
+     * may cause duplicates, never gaps or reordering.
+     */
+    private void assertEveryEventWasPublishedInPerWorkflowOrder() {
+        Map<String, List<RecordedEvent>> histories = new HashMap<>();
+        ids.forEach(id -> histories.put(id, db.history(id)));
+        long committed = histories.values().stream().mapToLong(List::size).sum();
+        try (EventStream stream = new EventStream(KafkaTestcontainer.bootstrapServers(), topic)) {
+            List<EventStream.Received> received = stream.readUntil(all -> all.stream()
+                    .map(r -> r.workflowId() + "#" + r.seq()).distinct().count() >= committed, Duration.ofSeconds(60));
+
+            for (String id : ids) {
+                List<EventStream.Received> mine = received.stream().filter(r -> r.workflowId().equals(id)).toList();
+                List<String> firstArrivals = mine.stream().map(r -> r.seq() + ":" + r.eventType()).distinct().toList();
+                assertThat(firstArrivals).as("every event of %s, deduplicated, in seq order", id)
+                        .containsExactlyElementsOf(histories.get(id).stream()
+                                .map(e -> e.seq() + ":" + e.event().eventType()).toList());
+                assertThat(mine.stream().map(EventStream.Received::partition).distinct()).as("one partition for " + id)
+                        .hasSize(1);
+                assertThat(mine).as("records of %s are keyed by its id", id).allMatch(r -> id.equals(r.key()));
+            }
+        }
+    }
 
     /** Activities at seqs 1, 3, 4 and a durable timer at seq 2, so the timer firers on all nodes race too. */
     private static WorkflowFunction flow(ActivityOptions activity) {

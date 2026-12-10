@@ -194,6 +194,7 @@ event_outbox (
 - **`jsonb` for event attributes, not protobuf bytes.** History stays readable and queryable in `psql` (`attributes->>'activityType'`), which matters a lot while debugging. The cost is larger rows. The schema is enforced in Java by typed event records.
 - **The queue in Postgres, not in Kafka or Redis.** Tasks must be created *in the same transaction* as the events that cause them. If the queue lived elsewhere, we'd need two-phase commit or an outbox just to enqueue work, which is exactly the dual-write bug durable engines exist to avoid. `FOR UPDATE SKIP LOCKED` lets many pollers dequeue concurrently without blocking each other. Kafka is used only for *publishing* events to outside consumers (M6), via an outbox.
 - **One transition primitive: decide, then evolve.** `EventStore.transition(workflowId, decider)` locks the execution row, replays history into `WorkflowState`, asks the decider (a function `state → new events`) what happens next, validates each new event by applying it to the state (`WorkflowState.apply` throws on an illegal transition), then inserts the events, creates the tasks they imply and updates the projection. Every feature (task completion, timers, signals) is a new decider, not a new write path.
+- **Lock ordering.** Transitions lock the workflow row first, then any task row (inside the decider). The one exception is workflow-task polling, which must find a task first (`SKIP LOCKED`) and then lock its workflow. That can't deadlock, because nothing holding a workflow lock waits on a `PENDING` workflow-task row: fenced operations only match `LEASED` rows, and a new workflow task is only inserted when none is open. The lease reaper scans without locks and re-checks each row under the workflow lock, so it follows the normal order.
 - **A row lock on `workflow_executions` per transition (pessimistic).** Every transition begins with `SELECT … FOR UPDATE` on the execution row, so transitions for one workflow are serialized while different workflows run fully in parallel. *Alternative:* optimistic concurrency with a `version` column and retry on conflict. That is better under low contention but needs retry loops everywhere. Per-workflow contention is low and the lock is held for milliseconds, so the simpler pessimistic version wins. The `(workflow_id, seq)` primary key is a second safety net: a bug that tried to write a duplicate event would fail loudly instead of forking history.
 
 ### 4.3 History event types
@@ -248,6 +249,7 @@ service WorkerService {
 
 - **Long polling.** A `Poll*` call blocks up to 30s (configurable) until a task is available, then returns an empty response. That gives near-instant dispatch without a push channel and without workers hammering the DB. M2 implements the wait as a DB re-check loop with short backoff. M6 may add Postgres `LISTEN/NOTIFY` to wake pollers instantly.
 - **Task token.** An opaque `bytes` field that encodes `(task_id, lease_token)`. Every `Complete`/`Fail`/`Heartbeat` must present it.
+- **History is sent with JSON attributes** (`HistoryEvent{seq, event_type, timestamp, attributes_json}`), the engine's canonical event encoding, so the 12 event schemas aren't duplicated in proto. **Commands are fully typed protobuf**, because they are input the engine must validate. Payloads must be valid JSON (`json/plain`), checked at the gRPC boundary.
 - **Commands** (in `CompleteWorkflowTaskRequest`): `oneof { ScheduleActivity{seq, activity_type, input, task_queue, options}, StartTimer{seq, duration}, CancelTimer{seq}, CompleteWorkflow{result}, FailWorkflow{failure} }`.
 - **Payloads** are `{bytes data; string encoding}` with `encoding = "json/plain"` by default, so SDKs stay free to add other codecs later.
 - **Errors** use gRPC status codes: `NOT_FOUND` for an unknown task, `FAILED_PRECONDITION` for a stale lease (the worker should drop the task), `INVALID_ARGUMENT` for a malformed command.
@@ -271,10 +273,12 @@ A workflow has **at most one outstanding workflow task** (`workflow_task_open`).
 ### 6.3 Leases, fencing and crash detection
 - Polling a task sets `status=LEASED`, a fresh `lease_token`, and `lease_expires_at = now() + min(start_to_close, heartbeat_timeout)`.
 - A heartbeat extends `lease_expires_at` and may store `heartbeat_details`, so a retried activity can resume from its last checkpoint.
-- **Completion is fenced:** `UPDATE tasks … WHERE task_id = ? AND lease_token = ? AND status = 'LEASED'`. Zero rows updated means the lease was lost (the worker was presumed dead and the task re-leased), so the engine rejects the call with `FAILED_PRECONDITION`. This is the mechanism that stops a "zombie" worker, one that was only slow, from completing a task twice.
+- An activity lease also records `attempt_deadline = start + start_to_close`. Heartbeats extend the lease but never past that deadline or the schedule-to-close deadline, and a heartbeat that arrives after the lease expired is refused.
+- **Completion is fenced:** `SELECT … FOR UPDATE WHERE task_id = ? AND lease_token = ? AND status = 'LEASED'`, under the workflow lock. Zero rows updated means the lease was lost (the worker was presumed dead and the task re-leased), so the engine rejects the call with `FAILED_PRECONDITION`. This is the mechanism that stops a "zombie" worker, one that was only slow, from completing a task twice.
 - The **lease reaper** (a background scanner on every node, `SKIP LOCKED` so nodes don't collide) finds `LEASED` tasks whose `lease_expires_at < now()`:
   - Activity task: treated as a timeout failure and handed to the retry policy (§6.4).
-  - Workflow task: append `WorkflowTaskTimedOut` and reschedule it. Replay makes this safe.
+  - Workflow task: append `WorkflowTaskTimedOut` and reschedule it as a new task row. Replay makes this safe.
+- Why the token matters: a timed-out *workflow* task gets a new row, so a stale token already fails the `status = 'LEASED'` check. An *activity* retry reuses the same row, which is `LEASED` again by the next attempt, so the lease token is the only thing that separates a zombie attempt-1 worker from the attempt-2 worker. The integration test `zombieWorkerFromAnEarlierAttemptCannotCompleteTheRetry` fails if the token check is removed.
 
 ### 6.4 Retries, timeouts and delivery guarantees
 - **Retry policy** (per activity, with defaults): `initial_interval=1s`, `backoff_coefficient=2.0`, `max_interval=100s`, `max_attempts=3` (0 = unlimited), `non_retryable_error_types=[]`.
@@ -285,6 +289,8 @@ A workflow has **at most one outstanding workflow task** (`workflow_task_open`).
   - `heartbeat_timeout`: the maximum gap between heartbeats. It catches a dead worker on a 2-hour activity in seconds, not hours.
   - `schedule_to_close`: the overall deadline across all attempts. Exceeding it means `ActivityTaskTimedOut`, with no more retries.
   - Workflow task timeout: 10s by default.
+- A retry that would start after the schedule-to-close deadline is not scheduled; the final failure is recorded instead.
+- **Workflow tasks** that fail or time out are rescheduled with backoff (1s doubling to 60s, unbounded attempts), based on consecutive failures, so a bug in workflow code can't hot-loop. A completion whose commands the engine rejects (e.g. a reused activity seq) is recorded as `WorkflowTaskFailed{type: InvalidCommand}` and the worker gets `INVALID_ARGUMENT`.
 - **Guarantees, stated precisely:**
   - Workflow history transitions: **exactly once** (transactional append + fencing + unique `(workflow_id, seq)`).
   - Workflow completion: **exactly once** (guarded by `status = 'RUNNING'` inside the locked transaction).

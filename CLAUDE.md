@@ -53,5 +53,8 @@ Use the Maven wrapper, never a system Maven. Python dependencies go in `sdk-pyth
 - Integration tests use **real Postgres via Testcontainers** (one shared singleton container per JVM). Never mock the database or swap in H2: the correctness argument depends on real Postgres locking semantics.
 - **No `Thread.sleep` in tests.** Use Awaitility for async conditions and an injectable `Clock` / short configurable timeouts for time-based behavior.
 - Test names describe behavior: `staleLeaseTokenIsRejectedOnCompletion()`.
+- **Test class names must not start with `Test`.** Surefire's default includes `**/Test*.java`, so a class like `TestkitFooIT` would also run in the fast unit phase.
+- `Thread.sleep` is allowed only for a deliberate, commented pause that sets up a scenario (e.g. letting a poll reach its wait), never to wait for a condition.
 - Concurrency and crash tests must assert invariants (exactly one completion, contiguous seqs), not just "no exception".
+- For a test that claims to verify a safety mechanism (locks, fencing, wake-ups, shutdown), remove the mechanism once and confirm the test fails, then restore it from git. A test that passes either way proves nothing.
 - A flaky test is a bug: fix the cause, don't add retries.

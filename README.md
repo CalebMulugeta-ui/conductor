@@ -48,7 +48,7 @@ On macOS/Linux, use `./mvnw` instead of `.\mvnw.cmd`.
 ## Roadmap
 - [x] M0: Scaffold (Maven modules, Compose Postgres, CI)
 - [x] M1: Event-sourced persistence and REST API
-- [ ] M2: gRPC worker protocol, leases, retries, timeouts
+- [x] M2: gRPC worker protocol, leases, retries, timeouts
 - [ ] M3: Crash recovery and fault-injection tests
 - [ ] M4: Sagas, durable timers, signals
 - [ ] M5: Python SDK and AI research-agent demo

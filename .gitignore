@@ -1,0 +1,34 @@
+# Build output
+target/
+*.class
+
+# IDEs
+.idea/
+*.iml
+.vscode/
+!.vscode/extensions.json
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Python (sdk-python)
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Secrets and local overrides
+.env
+*.env.local
+.claude/settings.local.json
+
+# Terraform (state can contain secrets; never commit it)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!example.tfvars

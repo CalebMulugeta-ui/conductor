@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "conductor-sdk"
+version = "0.1.0"
+description = "Python SDK for Conductor, a durable workflow engine for AI agents"
+requires-python = ">=3.11"
+# Lower bounds match the generated stubs: the gencode refuses to load on an older runtime.
+dependencies = [
+    "grpcio>=1.86.0",
+    "protobuf>=7.35.1,<8",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "grpcio-tools>=1.86.0"]
+# Only needed for the demo's opt-in real LLM mode (costs money; the default is a deterministic mock).
+claude = ["anthropic>=0.40"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+conductor = ["py.typed", "v1/*.pyi"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "integration: needs a running engine (docker compose up); skipped if unreachable unless CONDUCTOR_REQUIRE_ENGINE=1",
+]

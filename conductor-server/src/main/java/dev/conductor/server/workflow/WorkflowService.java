@@ -6,6 +6,7 @@ import dev.conductor.core.history.RecordedEvent;
 import dev.conductor.core.history.WorkflowExecutionStarted;
 import dev.conductor.core.history.WorkflowTaskScheduled;
 import dev.conductor.core.state.WorkflowState;
+import dev.conductor.server.observability.WorkflowTracing;
 import dev.conductor.server.persistence.EventStore;
 import dev.conductor.server.persistence.WorkflowExecutionRepository;
 import java.util.List;
@@ -19,22 +20,29 @@ public class WorkflowService {
 
     private final WorkflowExecutionRepository executions;
     private final EventStore eventStore;
+    private final WorkflowTracing tracing;
 
-    public WorkflowService(WorkflowExecutionRepository executions, EventStore eventStore) {
+    public WorkflowService(WorkflowExecutionRepository executions, EventStore eventStore, WorkflowTracing tracing) {
         this.executions = executions;
         this.eventStore = eventStore;
+        this.tracing = tracing;
     }
 
     /**
      * Starts a workflow: execution row + [WorkflowExecutionStarted, WorkflowTaskScheduled] + a pending
      * workflow task, all in one transaction. Idempotent on workflowId.
+     *
+     * <p>Runs in a {@code start <type>} span whose context is recorded in the started event: the whole
+     * workflow joins that trace (SPEC §8). A duplicate start keeps the original trace.
      */
     @Transactional
     public StartResult start(StartWorkflowRequest request) {
         String workflowId = request.workflowId() != null ? request.workflowId() : UUID.randomUUID().toString();
-        WorkflowExecutionStarted started =
-                new WorkflowExecutionStarted(request.workflowType(), request.taskQueue(), request.input());
+        return tracing.inStartSpan(workflowId, request.workflowType(), traceContext -> start(workflowId, request,
+                new WorkflowExecutionStarted(request.workflowType(), request.taskQueue(), request.input(), traceContext)));
+    }
 
+    private StartResult start(String workflowId, StartWorkflowRequest request, WorkflowExecutionStarted started) {
         if (executions.insertIfAbsent(workflowId, started)) {
             // Our INSERT holds the new row's lock until commit, so append() runs with the lock held.
             eventStore.append(workflowId, WorkflowState.empty(), List.of(started, new WorkflowTaskScheduled()));

@@ -16,6 +16,13 @@ spring:
     locations: classpath:db/migration
 
 management:
+  tracing:
+    sampling:
+      # Boot's default is 10%. Every trace in development; lower it under real load. Decided once per workflow,
+      # at its start: the stored trace context carries the decision to every later step (SPEC §8).
+      probability: ${CONDUCTOR_TRACE_SAMPLING:1.0}
+  # Spans are exported over OTLP only when management.otlp.tracing.endpoint is set (docker compose sets it to
+  # the OTel Collector). Without it, spans are created (for log correlation) but not sent anywhere.
   endpoints:
     web:
       exposure:

@@ -27,5 +27,11 @@
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
         </dependency>
+        <!-- Continues the workflow's trace in each task (SPEC §8). API only: the application using the worker
+             chooses the SDK and exporter; without one, the API is a no-op. Version from Boot's BOM. -->
+        <dependency>
+            <groupId>io.opentelemetry</groupId>
+            <artifactId>opentelemetry-api</artifactId>
+        </dependency>
     </dependencies>
 </project>

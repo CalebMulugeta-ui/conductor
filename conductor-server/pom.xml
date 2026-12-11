@@ -45,6 +45,16 @@
             <groupId>io.micrometer</groupId>
             <artifactId>micrometer-registry-prometheus</artifactId>
         </dependency>
+        <!-- Tracing (SPEC §8): Micrometer Tracing's API, implemented by OpenTelemetry, exported over OTLP
+             to an OTel Collector. Boot auto-configures it; versions from Boot's BOM. -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-tracing-bridge-otel</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.opentelemetry</groupId>
+            <artifactId>opentelemetry-exporter-otlp</artifactId>
+        </dependency>
         <!-- Plain JDBC (JdbcClient) + transactions. No JPA: see SPEC §4.2. -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
@@ -99,6 +109,12 @@
         <dependency>
             <groupId>org.testcontainers</groupId>
             <artifactId>kafka</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- InMemorySpanExporter: tests assert on the spans the engine and the testkit worker export. -->
+        <dependency>
+            <groupId>io.opentelemetry</groupId>
+            <artifactId>opentelemetry-sdk-testing</artifactId>
             <scope>test</scope>
         </dependency>
     </dependencies>

@@ -44,6 +44,7 @@ public final class WorkflowState {
     private String workflowType;
     private String taskQueue;
     private Payload input;
+    private Map<String, String> traceContext = Map.of();
     private WorkflowStatus status;
     private Payload result;
     private Failure failure;
@@ -106,6 +107,7 @@ public final class WorkflowState {
                 workflowType = e.workflowType();
                 taskQueue = e.taskQueue();
                 input = e.input();
+                traceContext = e.traceContext();
                 status = WorkflowStatus.RUNNING;
             }
             case WorkflowTaskScheduled e -> {
@@ -236,6 +238,11 @@ public final class WorkflowState {
 
     public String taskQueue() {
         return taskQueue;
+    }
+
+    /** The trace context recorded at start (see {@link WorkflowExecutionStarted}); empty if none. */
+    public Map<String, String> traceContext() {
+        return traceContext;
     }
 
     public Payload input() {

@@ -94,6 +94,18 @@ class EventCodecTest {
     }
 
     @Test
+    void traceContextRoundTripsAndOldStartEventsWithoutItStillDecode() {
+        var started = new WorkflowExecutionStarted("Research", "q", INPUT,
+                java.util.Map.of("traceparent", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"));
+        assertThat(codec.fromJson("WorkflowExecutionStarted", codec.toJson(started))).isEqualTo(started);
+
+        // Histories written before M7 have no traceContext: they must stay readable forever.
+        HistoryEvent old = codec.fromJson("WorkflowExecutionStarted",
+                "{\"workflowType\":\"Research\",\"taskQueue\":\"q\",\"input\":null}");
+        assertThat(((WorkflowExecutionStarted) old).traceContext()).isEmpty();
+    }
+
+    @Test
     void derivedPropertiesAreNotSerialized() throws Exception {
         JsonNode node = mapper.readTree(codec.toJson(new ActivityTaskScheduled(1, "callLlm", "q", INPUT, OPTIONS)));
 

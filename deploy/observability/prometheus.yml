@@ -1,0 +1,15 @@
+# Prometheus scrapes each engine node's /actuator/prometheus (SPEC §8). Pull, not push: a node only exposes an
+# endpoint, and Prometheus notices a node that stops answering (the "up" metric).
+global:
+  scrape_interval: 5s       # short for local demos; 15-30s is typical in production
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: conductor-engine
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets:
+          # The compose engine (--profile engine). For an engine run on the host (mvnw spring-boot:run),
+          # use host.docker.internal:8080 instead. Never list both: the compose engine publishes port 8080, so
+          # host.docker.internal:8080 is the same process, and every counter would be scraped (and summed) twice.
+          - engine:8080

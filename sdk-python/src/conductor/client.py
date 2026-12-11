@@ -1,4 +1,5 @@
-"""A thin client for the engine's public REST API (SPEC §5.1). Standard library only."""
+"""A thin client for the engine's public REST API (SPEC §5.1). Standard library, plus the OpenTelemetry API to
+pass the caller's trace context on (so a traced application's trace continues into the workflow, SPEC §8)."""
 from __future__ import annotations
 
 import json
@@ -7,6 +8,8 @@ import urllib.error
 import urllib.request
 import uuid
 from typing import Any
+
+from opentelemetry import propagate
 
 __all__ = ["Client", "ConductorError", "WorkflowFailedError"]
 
@@ -69,8 +72,10 @@ class Client:
 
     def _send(self, method: str, path: str, body: Any, headers: dict) -> tuple[int, Any]:
         data = None if body is None else json.dumps(body).encode()
+        trace_headers: dict[str, str] = {}
+        propagate.inject(trace_headers)  # the current span's context (W3C traceparent), if there is one
         request = urllib.request.Request(self._base + path, data=data, method=method,
-                                         headers={"Content-Type": "application/json", **headers})
+                                         headers={"Content-Type": "application/json", **trace_headers, **headers})
         try:
             with urllib.request.urlopen(request, timeout=self._timeout) as response:
                 raw = response.read()

@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doThrow;
 
@@ -40,7 +41,7 @@ class WorkflowStartAtomicityIT {
     @Test
     void failureWhileCreatingTheTaskRollsBackTheWholeStart() {
         doThrow(new RuntimeException("simulated crash"))
-                .when(tasks).insertWorkflowTask(anyString(), anyString(), anyLong(), any(Instant.class));
+                .when(tasks).insertWorkflowTask(anyString(), anyString(), anyLong(), any(Instant.class), anyMap());
         String id = "wf-" + UUID.randomUUID();
 
         assertThatThrownBy(() -> service.start(

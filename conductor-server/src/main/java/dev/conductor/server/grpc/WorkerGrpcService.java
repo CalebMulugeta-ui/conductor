@@ -66,6 +66,7 @@ class WorkerGrpcService extends WorkerServiceGrpc.WorkerServiceImplBase {
                             .setWorkflowId(lease.task().workflowId())
                             .setWorkflowType(lease.workflowType())
                             .addAllHistory(lease.history().stream().map(mapper::toProto).toList())
+                            .putAllTraceContext(lease.task().traceContext())
                             .build())
                     .orElse(PollWorkflowTaskResponse.getDefaultInstance());
         });
@@ -110,7 +111,8 @@ class WorkerGrpcService extends WorkerServiceGrpc.WorkerServiceImplBase {
                 .setAttempt(task.attempt())
                 .setHeartbeatDetails(mapper.toProto(task.heartbeatDetails()))
                 .setStartToCloseTimeout(ProtoMapper.toProto(task.options().startToCloseTimeout()))
-                .setIdempotencyKey(task.workflowId() + "/" + task.activitySeq());
+                .setIdempotencyKey(task.workflowId() + "/" + task.activitySeq())
+                .putAllTraceContext(task.traceContext());
         if (task.options().heartbeatTimeout() != null) {
             builder.setHeartbeatTimeout(ProtoMapper.toProto(task.options().heartbeatTimeout()));
         }

@@ -72,6 +72,9 @@ message PollWorkflowTaskResponse {
   string workflow_id = 2;
   string workflow_type = 3;
   repeated HistoryEvent history = 4;   // the full history, including this task's WorkflowTaskStarted
+  // The workflow's distributed-tracing context (W3C traceparent/tracestate headers), recorded at start.
+  // A worker parents its span for this task to it, so the whole workflow is one trace (SPEC §8).
+  map<string, string> trace_context = 5;
 }
 
 message ScheduleActivityCommand {
@@ -141,6 +144,7 @@ message PollActivityTaskResponse {
   google.protobuf.Duration start_to_close_timeout = 8;
   google.protobuf.Duration heartbeat_timeout = 9;
   string idempotency_key = 10;         // "{workflow_id}/{activity_seq}", stable across attempts
+  map<string, string> trace_context = 11;  // as in PollWorkflowTaskResponse; same for every attempt
 }
 
 message RecordActivityHeartbeatRequest {

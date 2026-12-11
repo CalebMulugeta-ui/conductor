@@ -13,6 +13,7 @@ import dev.conductor.core.history.WorkflowTaskScheduled;
 import dev.conductor.core.state.WorkflowState;
 import dev.conductor.server.config.ConductorProperties;
 import dev.conductor.server.observability.ConductorMetrics;
+import dev.conductor.server.observability.WorkflowTracing;
 import dev.conductor.server.outbox.OutboxRepository;
 import dev.conductor.server.persistence.TaskRow.TaskKind;
 import dev.conductor.server.worker.TaskNotifier;
@@ -56,14 +57,15 @@ public class EventStore {
     private final TaskNotifier notifier;
     private final OutboxRepository outbox;
     private final ConductorMetrics metrics;
+    private final WorkflowTracing tracing;
     private final boolean notifyOtherNodes;
     private final RetryPolicy workflowTaskRetry;
     private final DoubleSupplier jitter;
 
     public EventStore(JdbcClient jdbc, EventCodec codec, WorkflowExecutionRepository executions,
                       TaskRepository tasks, TimerRepository timers, TaskNotifier notifier,
-                      OutboxRepository outbox, ConductorMetrics metrics, ConductorProperties properties,
-                      DoubleSupplier retryJitter) {
+                      OutboxRepository outbox, ConductorMetrics metrics, WorkflowTracing tracing,
+                      ConductorProperties properties, DoubleSupplier retryJitter) {
         this.jdbc = jdbc;
         this.codec = codec;
         this.executions = executions;
@@ -72,6 +74,7 @@ public class EventStore {
         this.notifier = notifier;
         this.outbox = outbox;
         this.metrics = metrics;
+        this.tracing = tracing;
         this.notifyOtherNodes = properties.poll().listenNotify();
         ConductorProperties.WorkflowTask wt = properties.workflowTask();
         // Workflow tasks that keep failing (e.g. a bug in workflow code) back off instead of hot-looping.
@@ -84,13 +87,12 @@ public class EventStore {
 
     @Transactional
     public TransitionResult transition(String workflowId, Function<WorkflowState, List<HistoryEvent>> decider) {
+        Instant startedAt = Instant.now(); // span timestamp only (tracing uses each node's clock)
         return metrics.timeTransition(() -> {
             if (!executions.lockForUpdate(workflowId)) {
                 throw new WorkflowNotFoundException(workflowId);
             }
-            WorkflowState state = WorkflowState.replay(readHistory(workflowId));
-            List<RecordedEvent> appended = append(workflowId, state, decider.apply(state));
-            return new TransitionResult(state, appended);
+            return decideAndAppend(workflowId, decider, startedAt);
         });
     }
 
@@ -104,14 +106,21 @@ public class EventStore {
     @Transactional
     public Optional<TransitionResult> tryTransition(String workflowId,
                                                     Function<WorkflowState, List<HistoryEvent>> decider) {
+        Instant startedAt = Instant.now();
         if (!executions.tryLockForUpdate(workflowId)) {
             return Optional.empty(); // skipped: not timed, nothing was done
         }
-        return Optional.of(metrics.timeTransition(() -> {
-            WorkflowState state = WorkflowState.replay(readHistory(workflowId));
-            List<RecordedEvent> appended = append(workflowId, state, decider.apply(state));
-            return new TransitionResult(state, appended);
-        }));
+        return Optional.of(metrics.timeTransition(() -> decideAndAppend(workflowId, decider, startedAt)));
+    }
+
+    /** With the workflow lock held: replay, decide, and append (inside a span, if anything is appended). */
+    private TransitionResult decideAndAppend(String workflowId, Function<WorkflowState, List<HistoryEvent>> decider,
+                                             Instant startedAt) {
+        WorkflowState state = WorkflowState.replay(readHistory(workflowId));
+        List<HistoryEvent> events = decider.apply(state);
+        List<RecordedEvent> appended = tracing.inTransitionSpan(workflowId, state.traceContext(), startedAt, events,
+                () -> append(workflowId, state, events));
+        return new TransitionResult(state, appended);
     }
 
     /**
@@ -200,11 +209,11 @@ public class EventStore {
                 Instant visibleAt = failures == 0
                         ? now
                         : now.plus(workflowTaskRetry.delayAfter(failures, jitter.getAsDouble()));
-                tasks.insertWorkflowTask(workflowId, state.taskQueue(), event.seq(), visibleAt);
+                tasks.insertWorkflowTask(workflowId, state.taskQueue(), event.seq(), visibleAt, state.traceContext());
                 wakePollers(TaskKind.WORKFLOW, state.taskQueue());
             }
             case ActivityTaskScheduled e -> {
-                tasks.insertActivityTask(workflowId, event.seq(), e, now);
+                tasks.insertActivityTask(workflowId, event.seq(), e, now, state.traceContext());
                 wakePollers(TaskKind.ACTIVITY, e.taskQueue());
             }
             case TimerStarted e -> timers.insert(workflowId, e.timerSeq(), event.seq(), now.plus(e.duration()));

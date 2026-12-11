@@ -12,6 +12,7 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -28,7 +29,7 @@ public class TaskRepository {
             task_id, workflow_id, kind, task_queue, scheduled_event_seq, activity_seq, activity_type,
             input::text AS input, status, attempt, lease_token, lease_expires_at, attempt_deadline,
             schedule_to_close_deadline, options::text AS options, heartbeat_details::text AS heartbeat_details,
-            visible_at, leased_at
+            visible_at, leased_at, trace_context::text AS trace_context
             """;
 
     private final JdbcClient jdbc;
@@ -41,28 +42,32 @@ public class TaskRepository {
 
     // ---------- creation (called by EventStore inside a transition) ----------
 
-    public void insertWorkflowTask(String workflowId, String taskQueue, long scheduledEventSeq, Instant visibleAt) {
+    public void insertWorkflowTask(String workflowId, String taskQueue, long scheduledEventSeq, Instant visibleAt,
+                                   Map<String, String> traceContext) {
         jdbc.sql("""
-                        INSERT INTO tasks (workflow_id, kind, task_queue, scheduled_event_seq, status, visible_at)
-                        VALUES (:workflowId, 'WORKFLOW', :taskQueue, :seq, 'PENDING', :visibleAt)
+                        INSERT INTO tasks (workflow_id, kind, task_queue, scheduled_event_seq, status, visible_at,
+                                           trace_context)
+                        VALUES (:workflowId, 'WORKFLOW', :taskQueue, :seq, 'PENDING', :visibleAt,
+                                CAST(:traceContext AS jsonb))
                         """)
                 .param("workflowId", workflowId)
                 .param("taskQueue", taskQueue)
                 .param("seq", scheduledEventSeq)
                 .param("visibleAt", utc(visibleAt))
+                .param("traceContext", traceContextJson(traceContext))
                 .update();
     }
 
     public void insertActivityTask(String workflowId, long scheduledEventSeq, ActivityTaskScheduled activity,
-                                   Instant now) {
+                                   Instant now, Map<String, String> traceContext) {
         Duration scheduleToClose = activity.options().scheduleToCloseTimeout();
         jdbc.sql("""
                         INSERT INTO tasks (workflow_id, kind, task_queue, scheduled_event_seq, activity_seq,
                                            activity_type, input, status, visible_at, options,
-                                           schedule_to_close_deadline)
+                                           schedule_to_close_deadline, trace_context)
                         VALUES (:workflowId, 'ACTIVITY', :taskQueue, :seq, :activitySeq,
                                 :activityType, CAST(:input AS jsonb), 'PENDING', :now, CAST(:options AS jsonb),
-                                :deadline)
+                                :deadline, CAST(:traceContext AS jsonb))
                         """)
                 .param("workflowId", workflowId)
                 .param("taskQueue", activity.taskQueue())
@@ -73,6 +78,7 @@ public class TaskRepository {
                 .param("now", utc(now))
                 .param("options", codec.write(activity.options()))
                 .param("deadline", scheduleToClose == null ? null : utc(now.plus(scheduleToClose)))
+                .param("traceContext", traceContextJson(traceContext))
                 .update();
     }
 
@@ -289,7 +295,17 @@ public class TaskRepository {
                 kind == TaskKind.ACTIVITY && options != null ? codec.read(options, ActivityOptions.class) : null,
                 details == null ? null : new Payload(details),
                 SqlTime.instant(rs, "visible_at"),
-                SqlTime.instant(rs, "leased_at"));
+                SqlTime.instant(rs, "leased_at"),
+                traceContext(rs.getString("trace_context")));
+    }
+
+    private String traceContextJson(Map<String, String> traceContext) {
+        return traceContext == null || traceContext.isEmpty() ? null : codec.write(traceContext);
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, String> traceContext(String json) {
+        return json == null ? Map.of() : Map.copyOf(codec.read(json, Map.class));
     }
 
     private static OffsetDateTime utc(Instant instant) {

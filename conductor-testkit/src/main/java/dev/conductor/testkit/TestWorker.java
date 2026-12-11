@@ -14,6 +14,14 @@ import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import io.opentelemetry.api.OpenTelemetry;
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.SpanKind;
+import io.opentelemetry.api.trace.StatusCode;
+import io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator;
+import io.opentelemetry.context.Context;
+import io.opentelemetry.context.Scope;
+import io.opentelemetry.context.propagation.TextMapGetter;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Map;
@@ -27,6 +35,9 @@ import java.util.function.Function;
 /**
  * A minimal worker for tests: long-polls one task queue for workflow and activity tasks and runs the
  * registered code. Each poller is a virtual thread.
+ *
+ * <p>Each task runs in a span parented to the workflow's trace context, which the engine sends with every
+ * task (SPEC §8). The worker uses whatever {@link OpenTelemetry} it is given; by default a no-op.
  */
 public final class TestWorker implements AutoCloseable {
 
@@ -45,6 +56,20 @@ public final class TestWorker implements AutoCloseable {
     private volatile boolean running;
     private volatile boolean crashed;
     private volatile FaultInjector faults = FaultInjector.NONE;
+    private volatile OpenTelemetry openTelemetry = OpenTelemetry.noop();
+
+    /** Reads propagation headers from the task's trace_context map. */
+    private static final TextMapGetter<Map<String, String>> MAP_GETTER = new TextMapGetter<>() {
+        @Override
+        public Iterable<String> keys(Map<String, String> carrier) {
+            return carrier.keySet();
+        }
+
+        @Override
+        public String get(Map<String, String> carrier, String key) {
+            return carrier == null ? null : carrier.get(key);
+        }
+    };
 
     public TestWorker(String host, int port, String taskQueue) {
         this(host, port, taskQueue, Duration.ofSeconds(60));
@@ -72,6 +97,12 @@ public final class TestWorker implements AutoCloseable {
     /** Lets a test kill this worker at chosen points (M3 fault injection). Set before {@link #start}. */
     public TestWorker withFaultInjector(FaultInjector faults) {
         this.faults = faults;
+        return this;
+    }
+
+    /** Exports a span per workflow task and per activity attempt through this SDK. Set before {@link #start}. */
+    public TestWorker withOpenTelemetry(OpenTelemetry openTelemetry) {
+        this.openTelemetry = openTelemetry;
         return this;
     }
 
@@ -129,6 +160,19 @@ public final class TestWorker implements AutoCloseable {
     }
 
     private void handleWorkflowTask(PollWorkflowTaskResponse task) {
+        Span span = startTaskSpan("workflow " + task.getWorkflowType(), task.getTraceContextMap(), task.getWorkflowId());
+        try (Scope ignored = span.makeCurrent()) {
+            runWorkflowTask(task, span);
+        } catch (RuntimeException | Error e) {
+            span.recordException(e);
+            span.setStatus(StatusCode.ERROR);
+            throw e;
+        } finally {
+            span.end();
+        }
+    }
+
+    private void runWorkflowTask(PollWorkflowTaskResponse task, Span span) {
         maybeCrash(new FaultSite(FaultPoint.WORKFLOW_TASK_RECEIVED, task.getWorkflowId(), null, 0));
         WorkflowFunction function = workflows.get(task.getWorkflowType());
         if (function == null) {
@@ -138,6 +182,7 @@ public final class TestWorker implements AutoCloseable {
         }
         WorkflowTaskResult result = WorkflowReplayer.replay(function, task.getWorkflowId(), task.getHistoryList());
         if (result.failure() != null) {
+            span.setStatus(StatusCode.ERROR, result.failure().getMessage());
             report(s -> s.failWorkflowTask(FailWorkflowTaskRequest.newBuilder().setTaskToken(task.getTaskToken())
                     .setFailure(result.failure()).build()));
             return;
@@ -166,6 +211,20 @@ public final class TestWorker implements AutoCloseable {
     }
 
     private void handleActivityTask(PollActivityTaskResponse task) {
+        Span span = startTaskSpan("activity " + task.getActivityType(), task.getTraceContextMap(), task.getWorkflowId());
+        span.setAttribute("conductor.attempt", task.getAttempt());
+        try (Scope ignored = span.makeCurrent()) {
+            runActivityTask(task, span);
+        } catch (RuntimeException | Error e) {
+            span.recordException(e);
+            span.setStatus(StatusCode.ERROR);
+            throw e;
+        } finally {
+            span.end();
+        }
+    }
+
+    private void runActivityTask(PollActivityTaskResponse task, Span span) {
         ActivityFunction function = activities.get(task.getActivityType());
         String input = task.getInput().getData().isEmpty() ? null : task.getInput().getData().toString(StandardCharsets.UTF_8);
         String details = task.getHeartbeatDetails().getData().isEmpty()
@@ -192,6 +251,8 @@ public final class TestWorker implements AutoCloseable {
                 throw e; // lost lease (FAILED_PRECONDITION) is expected after a timeout; anything else isn't
             }
         } catch (Exception e) {
+            span.recordException(e);
+            span.setStatus(StatusCode.ERROR, String.valueOf(e.getMessage()));
             boolean nonRetryable = e instanceof NonRetryableException;
             String type = e instanceof NonRetryableException n ? n.failureType() : e.getClass().getSimpleName();
             try {
@@ -207,6 +268,20 @@ public final class TestWorker implements AutoCloseable {
     }
 
     // ---------- helpers ----------
+
+    /**
+     * A span for one task, parented to the workflow's trace. The engine writes W3C trace context, so it is
+     * read with the W3C propagator explicitly rather than whatever propagators the host app configured.
+     */
+    private Span startTaskSpan(String name, Map<String, String> traceContext, String workflowId) {
+        Context parent = W3CTraceContextPropagator.getInstance().extract(Context.root(), traceContext, MAP_GETTER);
+        return openTelemetry.getTracer("dev.conductor.testkit")
+                .spanBuilder(name)
+                .setParent(parent)
+                .setSpanKind(SpanKind.CONSUMER)
+                .setAttribute("conductor.workflow_id", workflowId)
+                .startSpan();
+    }
 
     private WorkerServiceGrpc.WorkerServiceBlockingStub stubWithDeadline() {
         return stub.withDeadlineAfter(pollDeadline.toMillis(), TimeUnit.MILLISECONDS);

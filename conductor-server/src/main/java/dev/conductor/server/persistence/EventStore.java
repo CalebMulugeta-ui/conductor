@@ -13,6 +13,7 @@ import dev.conductor.core.history.WorkflowTaskScheduled;
 import dev.conductor.core.state.WorkflowState;
 import dev.conductor.server.config.ConductorProperties;
 import dev.conductor.server.observability.ConductorMetrics;
+import dev.conductor.server.observability.LogContext;
 import dev.conductor.server.observability.WorkflowTracing;
 import dev.conductor.server.outbox.OutboxRepository;
 import dev.conductor.server.persistence.TaskRow.TaskKind;
@@ -88,12 +89,14 @@ public class EventStore {
     @Transactional
     public TransitionResult transition(String workflowId, Function<WorkflowState, List<HistoryEvent>> decider) {
         Instant startedAt = Instant.now(); // span timestamp only (tracing uses each node's clock)
-        return metrics.timeTransition(() -> {
-            if (!executions.lockForUpdate(workflowId)) {
-                throw new WorkflowNotFoundException(workflowId);
-            }
-            return decideAndAppend(workflowId, decider, startedAt);
-        });
+        try (LogContext ignored = LogContext.with(LogContext.WORKFLOW_ID, workflowId)) {
+            return metrics.timeTransition(() -> {
+                if (!executions.lockForUpdate(workflowId)) {
+                    throw new WorkflowNotFoundException(workflowId);
+                }
+                return decideAndAppend(workflowId, decider, startedAt);
+            });
+        }
     }
 
     /**
@@ -110,17 +113,22 @@ public class EventStore {
         if (!executions.tryLockForUpdate(workflowId)) {
             return Optional.empty(); // skipped: not timed, nothing was done
         }
-        return Optional.of(metrics.timeTransition(() -> decideAndAppend(workflowId, decider, startedAt)));
+        try (LogContext ignored = LogContext.with(LogContext.WORKFLOW_ID, workflowId)) {
+            return Optional.of(metrics.timeTransition(() -> decideAndAppend(workflowId, decider, startedAt)));
+        }
     }
 
     /** With the workflow lock held: replay, decide, and append (inside a span, if anything is appended). */
     private TransitionResult decideAndAppend(String workflowId, Function<WorkflowState, List<HistoryEvent>> decider,
                                              Instant startedAt) {
         WorkflowState state = WorkflowState.replay(readHistory(workflowId));
-        List<HistoryEvent> events = decider.apply(state);
-        List<RecordedEvent> appended = tracing.inTransitionSpan(workflowId, state.traceContext(), startedAt, events,
-                () -> append(workflowId, state, events));
-        return new TransitionResult(state, appended);
+        // Log lines from here on point at the workflow's trace, even before the transition's span exists.
+        try (LogContext ignored = LogContext.with(LogContext.TRACE_ID, WorkflowTracing.traceId(state.traceContext()))) {
+            List<HistoryEvent> events = decider.apply(state);
+            List<RecordedEvent> appended = tracing.inTransitionSpan(workflowId, state.traceContext(), startedAt,
+                    events, () -> append(workflowId, state, events));
+            return new TransitionResult(state, appended);
+        }
     }
 
     /**

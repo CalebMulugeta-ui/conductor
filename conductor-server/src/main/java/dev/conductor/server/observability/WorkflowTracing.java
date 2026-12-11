@@ -109,6 +109,19 @@ public class WorkflowTracing {
         }
     }
 
+    /**
+     * The trace id in a stored W3C context ({@code 00-<trace id>-<span id>-<flags>}), or null. Used to tag
+     * log lines with the workflow's trace even when no span is active (e.g. while a transition decides).
+     */
+    public static String traceId(Map<String, String> workflowContext) {
+        String traceparent = workflowContext.get("traceparent");
+        if (traceparent == null) {
+            return null;
+        }
+        String[] parts = traceparent.split("-");
+        return parts.length == 4 ? parts[1] : null;
+    }
+
     private static String spanName(List<HistoryEvent> events) {
         return events.stream()
                 .filter(e -> e instanceof WorkflowExecutionCompleted || e instanceof WorkflowExecutionFailed)

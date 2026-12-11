@@ -72,6 +72,19 @@ pytest                                    # unit + integration (conformance, wor
 python -m examples.research_agent         # the demo worker; see its README for the curl steps
 ```
 
+## Observability
+
+```powershell
+docker compose -f deploy/docker-compose.yml --profile engine --profile observability up -d --build --wait
+```
+
+- **Grafana** at http://localhost:3000 opens on the Conductor dashboard: throughput, workflow and activity outcomes, queue depth, age of the oldest ready task, schedule-to-start p50/p99, transition latency, outbox backlog, DB pool.
+- **Jaeger** at http://localhost:16686. Each workflow is one trace, from the client's request through every engine step and every worker attempt (Java and Python), even across restarts and days of waiting. Run the demo worker with `$env:OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:4318"` (needs `pip install -e ".[otel]"`) to see its spans too.
+- **Prometheus** at http://localhost:9091. The engine exposes `/actuator/prometheus`.
+- The compose engine logs JSON with `workflow_id`, `task_id` and `traceId` fields, so a log line leads to its trace.
+
+Metric names and the trace design: [SPEC.md §8](SPEC.md).
+
 ## Project layout
 | Path | Contents |
 |---|---|
@@ -92,6 +105,6 @@ python -m examples.research_agent         # the demo worker; see its README for 
 - [x] M4: Sagas, durable timers, signals
 - [x] M5: Python SDK and AI research-agent demo
 - [x] M6: Multi-node scaling and Kafka event stream
-- [ ] M7: Observability
+- [x] M7: Observability
 - [ ] M8: Docker, Helm, Terraform
 - [ ] M9: Load testing and benchmarks

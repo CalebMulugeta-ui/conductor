@@ -17,6 +17,7 @@ import dev.conductor.core.state.WorkflowState;
 import dev.conductor.server.config.ConductorProperties;
 import dev.conductor.server.observability.ConductorMetrics;
 import dev.conductor.server.observability.ConductorMetrics.AttemptOutcome;
+import dev.conductor.server.observability.LogContext;
 import dev.conductor.server.persistence.EventStore;
 import dev.conductor.server.persistence.TaskRepository;
 import dev.conductor.server.persistence.TaskRepository.ExpiredLease;
@@ -176,7 +177,7 @@ public class WorkerTaskService {
     // =====================================================================================
 
     public void completeWorkflowTask(TaskToken token, List<Command> commands) {
-        try {
+        try (LogContext ignored = taskLogContext(token)) {
             tx.executeWithoutResult(s -> {
                 TaskRow task = requireTask(token, TaskKind.WORKFLOW);
                 eventStore.transition(task.workflowId(), state -> {
@@ -196,14 +197,16 @@ public class WorkerTaskService {
     }
 
     public void failWorkflowTask(TaskToken token, Failure failure) {
-        tx.executeWithoutResult(s -> {
-            TaskRow task = requireTask(token, TaskKind.WORKFLOW);
-            eventStore.transition(task.workflowId(), state -> {
-                fence(token);
-                tasks.markCompleted(token.taskId());
-                return WorkflowDecisions.failWorkflowTask(state, failure);
+        try (LogContext ignored = taskLogContext(token)) {
+            tx.executeWithoutResult(s -> {
+                TaskRow task = requireTask(token, TaskKind.WORKFLOW);
+                eventStore.transition(task.workflowId(), state -> {
+                    fence(token);
+                    tasks.markCompleted(token.taskId());
+                    return WorkflowDecisions.failWorkflowTask(state, failure);
+                });
             });
-        });
+        }
     }
 
     // =====================================================================================
@@ -218,6 +221,12 @@ public class WorkerTaskService {
     }
 
     public void completeActivityTask(TaskToken token, Payload result) {
+        try (LogContext ignored = taskLogContext(token)) {
+            completeActivityTaskInContext(token, result);
+        }
+    }
+
+    private void completeActivityTaskInContext(TaskToken token, Payload result) {
         tx.executeWithoutResult(s -> {
             TaskRow task = requireTask(token, TaskKind.ACTIVITY);
             eventStore.transition(task.workflowId(), state -> {
@@ -235,6 +244,12 @@ public class WorkerTaskService {
 
     /** @param nonRetryable the activity itself declared the error permanent (e.g. invalid input) */
     public void failActivityTask(TaskToken token, Failure failure, boolean nonRetryable) {
+        try (LogContext ignored = taskLogContext(token)) {
+            failActivityTaskInContext(token, failure, nonRetryable);
+        }
+    }
+
+    private void failActivityTaskInContext(TaskToken token, Failure failure, boolean nonRetryable) {
         tx.executeWithoutResult(s -> {
             TaskRow task = requireTask(token, TaskKind.ACTIVITY);
             eventStore.transition(task.workflowId(), state -> {
@@ -260,6 +275,12 @@ public class WorkerTaskService {
      * still expired comes up again on the next pass. See {@link EventStore#tryTransition}.
      */
     public void timeOutExpiredLease(ExpiredLease expired) {
+        try (LogContext ignored = LogContext.with(LogContext.TASK_ID, String.valueOf(expired.taskId()))) {
+            timeOutExpiredLeaseInContext(expired);
+        }
+    }
+
+    private void timeOutExpiredLeaseInContext(ExpiredLease expired) {
         tx.executeWithoutResult(s -> eventStore.tryTransition(expired.workflowId(), state -> {
             Optional<TaskRow> locked = tasks.lockLeased(expired.taskId(), expired.leaseToken());
             if (locked.isEmpty()) {
@@ -270,6 +291,10 @@ public class WorkerTaskService {
             if (task.leaseExpiresAt().isAfter(now)) {
                 return List.of(); // a heartbeat extended it since the scan
             }
+            // The one engine event an operator most often needs to find: a worker died, hung or was too slow.
+            log.info("Lease expired: {} task {} (attempt {}{}) was never reported back by its worker",
+                    task.kind(), task.taskId(), task.attempt(),
+                    task.activityType() == null ? "" : ", activity " + task.activityType());
             metrics.leaseExpired(task.kind(), task.taskQueue());
             if (task.kind() == TaskKind.ACTIVITY) {
                 metrics.activityAttempt(task.activityType(), AttemptOutcome.TIMED_OUT);
@@ -346,6 +371,10 @@ public class WorkerTaskService {
             return TimeoutType.START_TO_CLOSE;
         }
         return TimeoutType.HEARTBEAT;
+    }
+
+    private static LogContext taskLogContext(TaskToken token) {
+        return LogContext.with(LogContext.TASK_ID, String.valueOf(token.taskId()));
     }
 
     private TaskRow requireTask(TaskToken token, TaskKind kind) {

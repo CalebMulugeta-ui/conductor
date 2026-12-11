@@ -40,6 +40,11 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-actuator</artifactId>
         </dependency>
+        <!-- Serves the Micrometer registry at /actuator/prometheus (SPEC §8). Version from Boot's BOM. -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-registry-prometheus</artifactId>
+        </dependency>
         <!-- Plain JDBC (JdbcClient) + transactions. No JPA: see SPEC §4.2. -->
         <dependency>
             <groupId>org.springframework.boot</groupId>

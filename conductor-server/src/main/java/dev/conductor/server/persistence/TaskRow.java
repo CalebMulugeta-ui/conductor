@@ -5,7 +5,10 @@ import dev.conductor.core.Payload;
 import java.time.Instant;
 import java.util.UUID;
 
-/** One row of the tasks table. {@code options} is null for workflow tasks. */
+/**
+ * One row of the tasks table. {@code options} is null for workflow tasks. {@code leasedAt} is when the
+ * current lease started (null if never leased); {@code leasedAt - visibleAt} is the dispatch wait.
+ */
 public record TaskRow(
         long taskId,
         String workflowId,
@@ -22,7 +25,9 @@ public record TaskRow(
         Instant attemptDeadline,
         Instant scheduleToCloseDeadline,
         ActivityOptions options,
-        Payload heartbeatDetails) {
+        Payload heartbeatDetails,
+        Instant visibleAt,
+        Instant leasedAt) {
 
     public enum TaskKind { WORKFLOW, ACTIVITY }
 }

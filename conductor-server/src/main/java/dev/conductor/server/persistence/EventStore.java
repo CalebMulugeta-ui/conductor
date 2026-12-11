@@ -12,6 +12,7 @@ import dev.conductor.core.history.WorkflowExecutionFailed;
 import dev.conductor.core.history.WorkflowTaskScheduled;
 import dev.conductor.core.state.WorkflowState;
 import dev.conductor.server.config.ConductorProperties;
+import dev.conductor.server.observability.ConductorMetrics;
 import dev.conductor.server.outbox.OutboxRepository;
 import dev.conductor.server.persistence.TaskRow.TaskKind;
 import dev.conductor.server.worker.TaskNotifier;
@@ -54,13 +55,15 @@ public class EventStore {
     private final TimerRepository timers;
     private final TaskNotifier notifier;
     private final OutboxRepository outbox;
+    private final ConductorMetrics metrics;
     private final boolean notifyOtherNodes;
     private final RetryPolicy workflowTaskRetry;
     private final DoubleSupplier jitter;
 
     public EventStore(JdbcClient jdbc, EventCodec codec, WorkflowExecutionRepository executions,
                       TaskRepository tasks, TimerRepository timers, TaskNotifier notifier,
-                      OutboxRepository outbox, ConductorProperties properties, DoubleSupplier retryJitter) {
+                      OutboxRepository outbox, ConductorMetrics metrics, ConductorProperties properties,
+                      DoubleSupplier retryJitter) {
         this.jdbc = jdbc;
         this.codec = codec;
         this.executions = executions;
@@ -68,6 +71,7 @@ public class EventStore {
         this.timers = timers;
         this.notifier = notifier;
         this.outbox = outbox;
+        this.metrics = metrics;
         this.notifyOtherNodes = properties.poll().listenNotify();
         ConductorProperties.WorkflowTask wt = properties.workflowTask();
         // Workflow tasks that keep failing (e.g. a bug in workflow code) back off instead of hot-looping.
@@ -80,12 +84,14 @@ public class EventStore {
 
     @Transactional
     public TransitionResult transition(String workflowId, Function<WorkflowState, List<HistoryEvent>> decider) {
-        if (!executions.lockForUpdate(workflowId)) {
-            throw new WorkflowNotFoundException(workflowId);
-        }
-        WorkflowState state = WorkflowState.replay(readHistory(workflowId));
-        List<RecordedEvent> appended = append(workflowId, state, decider.apply(state));
-        return new TransitionResult(state, appended);
+        return metrics.timeTransition(() -> {
+            if (!executions.lockForUpdate(workflowId)) {
+                throw new WorkflowNotFoundException(workflowId);
+            }
+            WorkflowState state = WorkflowState.replay(readHistory(workflowId));
+            List<RecordedEvent> appended = append(workflowId, state, decider.apply(state));
+            return new TransitionResult(state, appended);
+        });
     }
 
     /**
@@ -99,11 +105,13 @@ public class EventStore {
     public Optional<TransitionResult> tryTransition(String workflowId,
                                                     Function<WorkflowState, List<HistoryEvent>> decider) {
         if (!executions.tryLockForUpdate(workflowId)) {
-            return Optional.empty();
+            return Optional.empty(); // skipped: not timed, nothing was done
         }
-        WorkflowState state = WorkflowState.replay(readHistory(workflowId));
-        List<RecordedEvent> appended = append(workflowId, state, decider.apply(state));
-        return Optional.of(new TransitionResult(state, appended));
+        return Optional.of(metrics.timeTransition(() -> {
+            WorkflowState state = WorkflowState.replay(readHistory(workflowId));
+            List<RecordedEvent> appended = append(workflowId, state, decider.apply(state));
+            return new TransitionResult(state, appended);
+        }));
     }
 
     /**
@@ -137,6 +145,7 @@ public class EventStore {
             materialize(workflowId, state, event, now);
         }
         executions.updateProjection(workflowId, state, now);
+        metrics.eventsAppended(state.workflowType(), recorded); // counted once this transaction commits
         return recorded;
     }
 

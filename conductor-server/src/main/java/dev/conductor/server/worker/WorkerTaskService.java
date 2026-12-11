@@ -15,6 +15,8 @@ import dev.conductor.core.history.WorkflowTaskStarted;
 import dev.conductor.core.state.IllegalTransitionException;
 import dev.conductor.core.state.WorkflowState;
 import dev.conductor.server.config.ConductorProperties;
+import dev.conductor.server.observability.ConductorMetrics;
+import dev.conductor.server.observability.ConductorMetrics.AttemptOutcome;
 import dev.conductor.server.persistence.EventStore;
 import dev.conductor.server.persistence.TaskRepository;
 import dev.conductor.server.persistence.TaskRepository.ExpiredLease;
@@ -56,15 +58,18 @@ public class WorkerTaskService {
     private final ConductorProperties properties;
     private final DoubleSupplier jitter;
     private final TransactionTemplate tx;
+    private final ConductorMetrics metrics;
 
     public WorkerTaskService(TaskRepository tasks, EventStore eventStore, TaskNotifier notifier,
-                             ConductorProperties properties, DoubleSupplier retryJitter, TransactionTemplate tx) {
+                             ConductorProperties properties, DoubleSupplier retryJitter, TransactionTemplate tx,
+                             ConductorMetrics metrics) {
         this.tasks = tasks;
         this.eventStore = eventStore;
         this.notifier = notifier;
         this.properties = properties;
         this.jitter = retryJitter;
         this.tx = tx;
+        this.metrics = metrics;
     }
 
     public record WorkflowTaskLease(TaskRow task, String workflowType, List<RecordedEvent> history) {
@@ -131,6 +136,7 @@ public class WorkerTaskService {
         TaskRow task = next.get();
         Duration timeout = properties.workflowTask().timeout();
         TaskRow leased = tasks.lease(task.taskId(), identity, timeout, timeout);
+        metrics.dispatched(leased);
 
         boolean[] orphaned = {false};
         EventStore.TransitionResult result = eventStore.transition(task.workflowId(), state -> {
@@ -158,7 +164,11 @@ public class WorkerTaskService {
     private Optional<TaskRow> tryLeaseActivityTask(String queue, String identity) {
         return tasks.lockNextPending(TaskKind.ACTIVITY, queue)
                 .map(task -> tasks.lease(task.taskId(), identity,
-                        task.options().initialLease(), task.options().startToCloseTimeout()));
+                        task.options().initialLease(), task.options().startToCloseTimeout()))
+                .map(leased -> {
+                    metrics.dispatched(leased);
+                    return leased;
+                });
     }
 
     // =====================================================================================
@@ -213,6 +223,7 @@ public class WorkerTaskService {
             eventStore.transition(task.workflowId(), state -> {
                 TaskRow leased = fence(token);
                 tasks.markCompleted(leased.taskId());
+                metrics.activityAttempt(leased.activityType(), AttemptOutcome.COMPLETED);
                 if (state.isClosed()) {
                     return List.of(); // workflow finished without waiting for this activity; drop the result
                 }
@@ -228,6 +239,7 @@ public class WorkerTaskService {
             TaskRow task = requireTask(token, TaskKind.ACTIVITY);
             eventStore.transition(task.workflowId(), state -> {
                 TaskRow leased = fence(token);
+                metrics.activityAttempt(leased.activityType(), AttemptOutcome.FAILED);
                 if (state.isClosed()) {
                     tasks.markCompleted(leased.taskId());
                     return List.of();
@@ -257,6 +269,10 @@ public class WorkerTaskService {
             Instant now = tasks.dbNow();
             if (task.leaseExpiresAt().isAfter(now)) {
                 return List.of(); // a heartbeat extended it since the scan
+            }
+            metrics.leaseExpired(task.kind(), task.taskQueue());
+            if (task.kind() == TaskKind.ACTIVITY) {
+                metrics.activityAttempt(task.activityType(), AttemptOutcome.TIMED_OUT);
             }
 
             if (task.kind() == TaskKind.WORKFLOW) {

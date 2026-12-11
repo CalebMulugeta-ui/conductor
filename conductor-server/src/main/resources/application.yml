@@ -19,7 +19,8 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        # prometheus: the SPEC §8 metrics, scraped by Prometheus (deploy/observability/prometheus.yml).
+        include: health,info,prometheus
   endpoint:
     health:
       # Kubernetes-style liveness/readiness groups, used by the Helm chart in M8.

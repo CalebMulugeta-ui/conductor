@@ -1,0 +1,30 @@
+# OpenTelemetry Collector (SPEC §8): engine nodes and workers push spans here over OTLP; it batches them and
+# forwards to Jaeger. Apps only know the Collector, so swapping the backend (Tempo, a vendor) is a config change
+# here, not in every service. Metrics don't come through here: Prometheus scrapes the engine directly.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  # Refuse data instead of crashing when a burst would exceed the container's memory.
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 200
+  batch: {}
+
+exporters:
+  otlp_grpc/jaeger:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp_grpc/jaeger]

@@ -1,6 +1,7 @@
 # Local development dependencies. Start with:
 #   docker compose -f deploy/docker-compose.yml up -d
-# Postgres and Kafka by default; the engine is opt-in (below). M7 adds the observability stack here.
+# Postgres and Kafka by default. Opt-in profiles: "engine" (the engine itself, below) and "observability"
+# (OTel Collector, Jaeger, Prometheus, Grafana; at the end of the file).
 name: conductor
 
 services:
@@ -80,6 +81,9 @@ services:
       CONDUCTOR_WORKFLOWTASK_TIMEOUT: 5s
       CONDUCTOR_REAPER_INTERVAL: 500ms
       CONDUCTOR_TIMERS_INTERVAL: 200ms
+      # Observability (SPEC §8): spans to the OTel Collector, logs as JSON with workflow/task/trace ids.
+      MANAGEMENT_OTLP_TRACING_ENDPOINT: http://otel-collector:4318/v1/traces
+      LOGGING_STRUCTURED_FORMAT_CONSOLE: logstash
       JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=75
     mem_limit: 768m
     ports:
@@ -90,6 +94,58 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+
+  # ---------- Observability (M7, SPEC §8) ----------
+  #   docker compose -f deploy/docker-compose.yml --profile engine --profile observability up -d --build --wait
+  #   Grafana http://localhost:3000 (dashboard "Conductor"), Jaeger http://localhost:16686, Prometheus http://localhost:9091
+  # The Collector also starts with the engine profile alone, so the engine always has somewhere to send spans.
+  otel-collector:
+    profiles: ["engine", "observability"]
+    image: otel/opentelemetry-collector:0.166.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./observability/otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "4317:4317"   # OTLP gRPC, for engines/workers run on the host
+      - "4318:4318"   # OTLP HTTP
+    mem_limit: 256m
+
+  # Jaeger v2 all-in-one: receives OTLP from the Collector, keeps traces in memory, serves the UI.
+  jaeger:
+    profiles: ["observability"]
+    image: jaegertracing/jaeger:2.23.0
+    ports:
+      - "16686:16686"  # UI
+    mem_limit: 512m
+
+  prometheus:
+    profiles: ["observability"]
+    image: prom/prometheus:v3.16.0
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # lets it scrape an engine run on the host (Linux needs this)
+    ports:
+      - "9091:9090"   # host 9091: the engine's gRPC port already uses 9090
+    mem_limit: 512m
+
+  grafana:
+    profiles: ["observability"]
+    image: grafana/grafana:13.3.1
+    depends_on:
+      - prometheus
+    environment:
+      # Local development only: anonymous read-only access, no login form.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/conductor.json
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    mem_limit: 384m
 
 volumes:
   pgdata:

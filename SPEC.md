@@ -155,6 +155,7 @@ tasks (
   status              text NOT NULL,              -- PENDING | LEASED | COMPLETED
   attempt             int NOT NULL DEFAULT 1,
   visible_at          timestamptz NOT NULL,       -- not pollable before this (retry backoff)
+  leased_at           timestamptz,                -- DB time of the latest lease (schedule-to-start metric, M7)
   lease_token         uuid,                       -- fencing token, new on every lease
   lease_owner         text,                       -- worker identity, for debugging
   lease_expires_at    timestamptz,                -- start-to-close or heartbeat deadline
@@ -163,6 +164,7 @@ tasks (
   schedule_to_close_deadline timestamptz,         -- overall deadline across all attempts
   options             jsonb NOT NULL,             -- retry policy + timeouts
   last_failure        jsonb,
+  trace_context       jsonb,                      -- the workflow's W3C trace context, copied from its start (M7)
   created_at          timestamptz NOT NULL
 )
 -- UNIQUE (workflow_id, scheduled_event_seq): one task per scheduling event, never a duplicate.
@@ -272,6 +274,7 @@ service WorkerService {
 - **Task token.** An opaque `bytes` field that encodes `(task_id, lease_token)`. Every `Complete`/`Fail`/`Heartbeat` must present it.
 - **History is sent with JSON attributes** (`HistoryEvent{seq, event_type, timestamp, attributes_json}`), the engine's canonical event encoding, so the 12 event schemas aren't duplicated in proto. **Commands are fully typed protobuf**, because they are input the engine must validate. Payloads must be valid JSON (`json/plain`), checked at the gRPC boundary.
 - **Commands** (in `CompleteWorkflowTaskRequest`): `oneof { ScheduleActivity{seq, activity_type, input, task_queue, options}, StartTimer{seq, duration}, CancelTimer{seq}, CompleteWorkflow{result}, FailWorkflow{failure} }`. A `CancelTimer` for a timer that fired while the workflow task was in flight is accepted and records nothing (it lost the race; see §6.8). Cancelling a timer that never started is `INVALID_ARGUMENT`.
+- **Trace context** (M7). Both poll responses carry `map<string,string> trace_context`: the W3C `traceparent` (and `tracestate`) stored at workflow start, copied onto every task row. The worker starts its span as a child of it, so its work joins the workflow's trace (§8). A map, not a fixed field, so another propagation format needs no proto change.
 - **Payloads** are `{bytes data; string encoding}` with `encoding = "json/plain"` by default, so SDKs stay free to add other codecs later.
 - **Errors** use gRPC status codes: `NOT_FOUND` for an unknown task, `FAILED_PRECONDITION` for a stale lease (the worker should drop the task), `INVALID_ARGUMENT` for a malformed command.
 - **Workers retry reports.** A `Complete*`/`Fail*` call that fails with `UNAVAILABLE` (e.g. the engine is restarting) is retried for up to 30s. This is safe because reports are fenced: if an earlier try committed and only the response was lost, the retry is rejected with `FAILED_PRECONDITION` and dropped. Without it, an activity that finishes during an engine restart loses its result and runs again after its lease expires.
@@ -421,10 +424,43 @@ Clients and workers reach nodes through any load balancer. A request that fails 
 
 ## 8. Observability (M7)
 
-- **Metrics** (Micrometer → Prometheus): workflows started/completed/failed, activity attempts by outcome, task queue depth and age of oldest pending task (the key scaling signal), poll latency, lease expirations, replay/transition duration histograms.
-- **Traces** (OpenTelemetry): the trace context captured at workflow start is stored in `WorkflowExecutionStarted` and propagated in task metadata, so one trace spans *start → each activity attempt → completion* across processes and across days. Exported via OTLP to an OTel Collector → Jaeger (local).
-- **Dashboard**: a Grafana dashboard JSON provisioned from the repo.
-- **Logs**: structured JSON with `workflow_id`, `task_id` and `trace_id` in MDC.
+Run it with `docker compose -f deploy/docker-compose.yml --profile engine --profile observability up -d`: Grafana on :3000 (anonymous viewer, the Conductor dashboard is the home page), Jaeger on :16686, Prometheus on :9091. Traces are **pushed** (engine and workers → OTel Collector over OTLP → Jaeger); metrics are **pulled** (Prometheus scrapes each node's `/actuator/prometheus` every 5s). Apps only know the Collector, so changing the trace backend is a Collector config change.
+
+### 8.1 Metrics (Micrometer → Prometheus)
+
+| Metric (Prometheus name) | Type | Labels | Meaning |
+|---|---|---|---|
+| `conductor_workflows_started_total` | counter | `workflow_type` | workflows started |
+| `conductor_workflows_closed_total` | counter | `workflow_type`, `outcome` (completed/failed/canceled) | workflows closed |
+| `conductor_activity_attempts_total` | counter | `activity_type`, `outcome` (completed/failed/timed_out) | every attempt, retried ones included (they write no history event, §4.3) |
+| `conductor_leases_expired_total` | counter | `kind`, `task_queue` | tasks whose worker never reported back |
+| `conductor_tasks_schedule_to_start_seconds` | histogram | `kind`, `task_queue` | `leased_at − visible_at`: how long ready work waited for a worker |
+| `conductor_transition_seconds` | histogram | | one transition: lock, replay, decide, append |
+| `conductor_tasks_pending` | gauge | `kind`, `task_queue` | ready tasks (`PENDING`, `visible_at <= now()`): queue depth |
+| `conductor_tasks_oldest_pending_age_seconds` | gauge | `kind`, `task_queue` | age of the oldest ready task: the key "add workers" signal |
+| `conductor_outbox_backlog` | gauge | | unpublished outbox rows (§4.4) |
+
+- **Counted after commit.** Counters and the schedule-to-start timer are updated in a `TransactionSynchronization.afterCommit` hook, so a rolled-back transition counts nothing (tested by mutation: counting before commit fails `MetricsIT`).
+- **Bounded labels only.** Types, queues, outcomes, never workflow or task ids: every label value combination is a separate time series in Prometheus.
+- **Counters and histograms are per node; Prometheus sums them.** Histograms publish buckets, so `histogram_quantile` over `sum by (le)` gives a p99 across nodes. Averaging per-node p99s would not.
+- **Gauges are cluster-wide.** A sampler (every 5s, `conductor.metrics.sample-interval`) queries the database, so every node reports the same value: aggregate them with `max`, not `sum`. A drained queue's series disappears instead of reporting a stale value.
+- Time comes from the DB (`leased_at`, `visible_at`, `now()`), consistent with §6.3.
+- Spring Boot's JVM, HTTP and Hikari pool metrics are exported too. The dashboard shows the DB pool.
+
+### 8.2 Traces (OpenTelemetry)
+
+- **One trace per workflow, for its whole life.** The W3C trace context of the start is stored in `WorkflowExecutionStarted.traceContext` and copied onto each task row (`tasks.trace_context`), so it survives restarts, other nodes and days of waiting. Every later span is parented to it.
+- **The start span** (`start <Type>`) is a child of the caller's HTTP span if the request carried a `traceparent` (the Python client sends the current context), otherwise a new root.
+- **Engine spans.** Each transition that appends events gets a span named after the closing event if there is one, else the first event (e.g. `ActivityTaskCompleted`), tagged `conductor.events` and `conductor.workflow_id`. It links to the span of the request that triggered it (a poll, a signal), which belongs to another trace.
+- **Worker spans.** The worker gets the context in the poll response (§5.2) and starts `workflow <Type>` / `activity <type>` (kind CONSUMER, `conductor.attempt`) as its child. A failed attempt gets ERROR status, so retries are visible in Jaeger. Java testkit and Python SDK both use the W3C propagator explicitly.
+- **Flat, not nested.** All spans are direct children of the start span. Nesting each step under the previous one would make a long workflow an unreadable staircase and gives no extra causal information.
+- **Sampling** is decided once, at start (`CONDUCTOR_TRACE_SAMPLING`, default 1.0 in development). Every later span follows the stored decision, so a workflow is either traced completely or not at all.
+- Spans are always created (log correlation needs the ids); they are exported only if `management.otlp.tracing.endpoint` is set.
+
+### 8.3 Logs
+
+- `LogContext` puts `workflow_id`, `task_id` and `traceId` in the MDC for the duration of a transition or a task report, and restores the previous values on close (scanner threads are reused). During a transition `traceId` is the **workflow's** trace id, read from the stored context, so a log line can be looked up in Jaeger.
+- The compose engine logs Spring Boot structured JSON (`LOGGING_STRUCTURED_FORMAT_CONSOLE=logstash`); MDC entries become top-level fields. Local runs keep the readable console format.
 
 ## 9. Deployment (M8)
 - Multi-stage Dockerfile (Maven build → `eclipse-temurin:21-jre`), non-root user.
@@ -441,7 +477,10 @@ Clients and workers reach nodes through any load balancer. A request that fails 
 | Queue in Postgres, polls re-check every second | Some idle DB load per waiting poll (wake-ups themselves are pushed via `LISTEN/NOTIFY`) | A matching service holding polls in memory (Temporal) |
 | `NOTIFY` takes a database-wide lock at commit | Serializes the commits of transactions that create tasks; may cap throughput (not yet measured, M9) | Batch or coalesce notifications; turn it off (`conductor.poll.listen-notify=false`) and accept re-check latency |
 | One outbox relay at a time | Kafka publish throughput is one node's | A relay per hash range of `workflow_id`, each with its own advisory lock |
-| Outbox rows are written even when no node runs a relay | The backlog grows without bound | Run a relay, or alert on the backlog (M7 metric) |
+| Outbox rows are written even when no node runs a relay | The backlog grows without bound | Run a relay, or alert on `conductor_outbox_backlog` |
+| Queue gauges come from a `GROUP BY` query on every node every 5s | Small fixed DB load per node, growing with nodes | Sample on the outbox-relay leader only, or keep counts in a table |
+| Span start/end times come from each node's clock | Slight ordering skew between spans from different hosts in Jaeger (persistence still uses DB time) | NTP; it affects only the trace view |
+| A workflow's trace can last days | Some backends drop or split very long traces | A new trace per workflow task, linked to the start span |
 
 ---
 

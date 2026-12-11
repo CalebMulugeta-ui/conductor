@@ -2,6 +2,9 @@
 
     worker = Worker("research-agent", workflows=[Research], activities=[call_llm, publish])
     worker.run()   # blocks; Ctrl+C (or worker.shutdown()) stops it gracefully
+
+Each workflow task and each activity attempt runs in an OpenTelemetry span that joins the workflow's trace
+(SPEC §8). Spans go to ``tracer_provider`` if given, else to the globally configured one (a no-op if none).
 """
 from __future__ import annotations
 
@@ -16,9 +19,11 @@ from datetime import timedelta
 from typing import Any, Callable, Iterable
 
 import grpc
+from opentelemetry import trace
 
 from conductor import activity as activity_api
 from conductor._converter import from_payload, to_payload
+from conductor._tracing import mark_failed, task_span
 from conductor._replay import run_workflow_task
 from conductor.errors import NonRetryableError
 from conductor.v1 import worker_service_pb2 as pb
@@ -45,7 +50,8 @@ _CHANNEL_OPTIONS = [
 class Worker:
     def __init__(self, task_queue: str, *, workflows: Iterable[type] = (), activities: Iterable[Callable] = (),
                  target: str = "localhost:9090", max_concurrent_activities: int = 10,
-                 workflow_pollers: int = 1, activity_pollers: int = 2, identity: str | None = None) -> None:
+                 workflow_pollers: int = 1, activity_pollers: int = 2, identity: str | None = None,
+                 tracer_provider: trace.TracerProvider | None = None) -> None:
         self.task_queue = task_queue
         self.identity = identity or f"py-{socket.gethostname()}-{threading.get_native_id()}"
         self._workflows = {getattr(w, "__conductor_workflow_name__", w.__name__): w for w in workflows}
@@ -59,6 +65,7 @@ class Worker:
         self._polls_lock = threading.Lock()
         self._threads: list[threading.Thread] = []
         self._pollers = (workflow_pollers if self._workflows else 0, activity_pollers if self._activities else 0)
+        self._tracer = trace.get_tracer("conductor.worker", tracer_provider=tracer_provider)
 
     # ------------------------------------------------------------------------------------------------ lifecycle
 
@@ -143,15 +150,21 @@ class Worker:
                                pb.PollWorkflowTaskRequest(task_queue=self.task_queue, worker_identity=self.identity))
         if task is None or not task.task_token:
             return  # empty poll or shutdown
+        with task_span(self._tracer, f"workflow {task.workflow_type}", task.trace_context, task.workflow_id) as span:
+            self._handle_workflow_task(task, span)
+
+    def _handle_workflow_task(self, task: pb.PollWorkflowTaskResponse, span: trace.Span) -> None:
         workflow_cls = self._workflows.get(task.workflow_type)
         if workflow_cls is None:
             failure = pb.Failure(type="UnknownWorkflowType", message=task.workflow_type)
+            mark_failed(span, message=f"unknown workflow type {task.workflow_type}")
             self._report(lambda: self._stub.FailWorkflowTask(
                 pb.FailWorkflowTaskRequest(task_token=task.task_token, failure=failure), timeout=_CALL_DEADLINE_S))
             return
         result = run_workflow_task(workflow_cls, task.workflow_id, list(task.history))
         if result.failure is not None:
             log.error("workflow task of %s failed: %s: %s", task.workflow_id, result.failure.type, result.failure.message)
+            mark_failed(span, message=f"{result.failure.type}: {result.failure.message}")
             self._report(lambda: self._stub.FailWorkflowTask(
                 pb.FailWorkflowTaskRequest(task_token=task.task_token, failure=result.failure), timeout=_CALL_DEADLINE_S))
         else:
@@ -188,6 +201,11 @@ class Worker:
             self._slots.release()
 
     def _execute(self, task: pb.PollActivityTaskResponse) -> None:
+        with task_span(self._tracer, f"activity {task.activity_type}", task.trace_context, task.workflow_id,
+                       attempt=task.attempt) as span:
+            self._execute_in_span(task, span)
+
+    def _execute_in_span(self, task: pb.PollActivityTaskResponse, span: trace.Span) -> None:
         token = task.task_token
         fn = self._activities.get(task.activity_type)
         info = activity_api.ActivityInfo(
@@ -201,12 +219,15 @@ class Worker:
                 raise NonRetryableError("UnknownActivityType", task.activity_type)
             result = _call(fn, from_payload(task.input))
         except activity_api.LeaseLostError:
+            span.set_attribute("conductor.lease_lost", True)
             log.info("activity %s of %s lost its lease; dropping the result", task.activity_type, task.workflow_id)
             return
         except NonRetryableError as e:
+            mark_failed(span, e)
             self._fail_activity(token, e.type, str(e), non_retryable=True)
             return
         except Exception as e:  # noqa: BLE001 - any activity error is reported; the engine decides on retry
+            mark_failed(span, e)
             self._fail_activity(token, type(e).__name__, str(e), non_retryable=False)
             return
         finally:

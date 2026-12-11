@@ -68,16 +68,25 @@ class HistoryEvent(_message.Message):
     def __init__(self, seq: _Optional[int] = ..., event_type: _Optional[str] = ..., timestamp: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., attributes_json: _Optional[str] = ...) -> None: ...
 
 class PollWorkflowTaskResponse(_message.Message):
-    __slots__ = ("task_token", "workflow_id", "workflow_type", "history")
+    __slots__ = ("task_token", "workflow_id", "workflow_type", "history", "trace_context")
+    class TraceContextEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
     TASK_TOKEN_FIELD_NUMBER: _ClassVar[int]
     WORKFLOW_ID_FIELD_NUMBER: _ClassVar[int]
     WORKFLOW_TYPE_FIELD_NUMBER: _ClassVar[int]
     HISTORY_FIELD_NUMBER: _ClassVar[int]
+    TRACE_CONTEXT_FIELD_NUMBER: _ClassVar[int]
     task_token: bytes
     workflow_id: str
     workflow_type: str
     history: _containers.RepeatedCompositeFieldContainer[HistoryEvent]
-    def __init__(self, task_token: _Optional[bytes] = ..., workflow_id: _Optional[str] = ..., workflow_type: _Optional[str] = ..., history: _Optional[_Iterable[_Union[HistoryEvent, _Mapping]]] = ...) -> None: ...
+    trace_context: _containers.ScalarMap[str, str]
+    def __init__(self, task_token: _Optional[bytes] = ..., workflow_id: _Optional[str] = ..., workflow_type: _Optional[str] = ..., history: _Optional[_Iterable[_Union[HistoryEvent, _Mapping]]] = ..., trace_context: _Optional[_Mapping[str, str]] = ...) -> None: ...
 
 class ScheduleActivityCommand(_message.Message):
     __slots__ = ("activity_seq", "activity_type", "task_queue", "input", "options")
@@ -166,7 +175,14 @@ class PollActivityTaskRequest(_message.Message):
     def __init__(self, task_queue: _Optional[str] = ..., worker_identity: _Optional[str] = ...) -> None: ...
 
 class PollActivityTaskResponse(_message.Message):
-    __slots__ = ("task_token", "workflow_id", "activity_seq", "activity_type", "input", "attempt", "heartbeat_details", "start_to_close_timeout", "heartbeat_timeout", "idempotency_key")
+    __slots__ = ("task_token", "workflow_id", "activity_seq", "activity_type", "input", "attempt", "heartbeat_details", "start_to_close_timeout", "heartbeat_timeout", "idempotency_key", "trace_context")
+    class TraceContextEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
     TASK_TOKEN_FIELD_NUMBER: _ClassVar[int]
     WORKFLOW_ID_FIELD_NUMBER: _ClassVar[int]
     ACTIVITY_SEQ_FIELD_NUMBER: _ClassVar[int]
@@ -177,6 +193,7 @@ class PollActivityTaskResponse(_message.Message):
     START_TO_CLOSE_TIMEOUT_FIELD_NUMBER: _ClassVar[int]
     HEARTBEAT_TIMEOUT_FIELD_NUMBER: _ClassVar[int]
     IDEMPOTENCY_KEY_FIELD_NUMBER: _ClassVar[int]
+    TRACE_CONTEXT_FIELD_NUMBER: _ClassVar[int]
     task_token: bytes
     workflow_id: str
     activity_seq: int
@@ -187,7 +204,8 @@ class PollActivityTaskResponse(_message.Message):
     start_to_close_timeout: _duration_pb2.Duration
     heartbeat_timeout: _duration_pb2.Duration
     idempotency_key: str
-    def __init__(self, task_token: _Optional[bytes] = ..., workflow_id: _Optional[str] = ..., activity_seq: _Optional[int] = ..., activity_type: _Optional[str] = ..., input: _Optional[_Union[_common_pb2.Payload, _Mapping]] = ..., attempt: _Optional[int] = ..., heartbeat_details: _Optional[_Union[_common_pb2.Payload, _Mapping]] = ..., start_to_close_timeout: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ..., heartbeat_timeout: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ..., idempotency_key: _Optional[str] = ...) -> None: ...
+    trace_context: _containers.ScalarMap[str, str]
+    def __init__(self, task_token: _Optional[bytes] = ..., workflow_id: _Optional[str] = ..., activity_seq: _Optional[int] = ..., activity_type: _Optional[str] = ..., input: _Optional[_Union[_common_pb2.Payload, _Mapping]] = ..., attempt: _Optional[int] = ..., heartbeat_details: _Optional[_Union[_common_pb2.Payload, _Mapping]] = ..., start_to_close_timeout: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ..., heartbeat_timeout: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ..., idempotency_key: _Optional[str] = ..., trace_context: _Optional[_Mapping[str, str]] = ...) -> None: ...
 
 class RecordActivityHeartbeatRequest(_message.Message):
     __slots__ = ("task_token", "details")

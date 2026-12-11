@@ -1,5 +1,6 @@
 package dev.conductor.core.history;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import dev.conductor.core.ActivityOptions;
@@ -16,6 +17,21 @@ class HistoryEventValidationTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new WorkflowExecutionStarted("T", null, null))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void startedTraceContextIsNeverNullAndCannotBeChangedAfterwards() {
+        assertThat(new WorkflowExecutionStarted("T", "q", null).traceContext()).isEmpty();
+        assertThat(new WorkflowExecutionStarted("T", "q", null, null).traceContext()).isEmpty();
+
+        var carrier = new java.util.HashMap<String, String>();
+        carrier.put("traceparent", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01");
+        var started = new WorkflowExecutionStarted("T", "q", null, carrier);
+        carrier.clear();
+
+        assertThat(started.traceContext()).containsKey("traceparent");
+        assertThatThrownBy(() -> started.traceContext().put("x", "y"))
+                .isInstanceOf(UnsupportedOperationException.class);
     }
 
     @Test

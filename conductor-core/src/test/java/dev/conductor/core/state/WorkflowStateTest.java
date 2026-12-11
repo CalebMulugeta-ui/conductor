@@ -75,6 +75,16 @@ class WorkflowStateTest {
         }
 
         @Test
+        void startedEventCarriesTheTraceContextEveryLaterStepJoins() {
+            var context = java.util.Map.of("traceparent", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01");
+            WorkflowState state = WorkflowState.replay(history(
+                    new WorkflowExecutionStarted("ResearchWorkflow", "research", INPUT, context)));
+
+            assertThat(state.traceContext()).isEqualTo(context);
+            assertThat(WorkflowState.replay(history(started())).traceContext()).isEmpty();
+        }
+
+        @Test
         void fullHappyPathEndsCompletedWithResult() {
             WorkflowState state = WorkflowState.replay(history(
                     started(),                                   // 1

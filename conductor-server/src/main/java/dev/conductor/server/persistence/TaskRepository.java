@@ -27,7 +27,8 @@ public class TaskRepository {
     private static final String COLUMNS = """
             task_id, workflow_id, kind, task_queue, scheduled_event_seq, activity_seq, activity_type,
             input::text AS input, status, attempt, lease_token, lease_expires_at, attempt_deadline,
-            schedule_to_close_deadline, options::text AS options, heartbeat_details::text AS heartbeat_details
+            schedule_to_close_deadline, options::text AS options, heartbeat_details::text AS heartbeat_details,
+            visible_at, leased_at
             """;
 
     private final JdbcClient jdbc;
@@ -125,6 +126,7 @@ public class TaskRepository {
                         SET status = 'LEASED',
                             lease_token = gen_random_uuid(),
                             lease_owner = :owner,
+                            leased_at = now(),
                             lease_expires_at = LEAST(now() + CAST(:leaseMs AS bigint) * interval '1 millisecond',
                                                      schedule_to_close_deadline),
                             attempt_deadline = now() + CAST(:attemptMs AS bigint) * interval '1 millisecond',
@@ -285,7 +287,9 @@ public class TaskRepository {
                 SqlTime.instant(rs, "attempt_deadline"),
                 SqlTime.instant(rs, "schedule_to_close_deadline"),
                 kind == TaskKind.ACTIVITY && options != null ? codec.read(options, ActivityOptions.class) : null,
-                details == null ? null : new Payload(details));
+                details == null ? null : new Payload(details),
+                SqlTime.instant(rs, "visible_at"),
+                SqlTime.instant(rs, "leased_at"));
     }
 
     private static OffsetDateTime utc(Instant instant) {

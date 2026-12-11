@@ -12,7 +12,8 @@ public record ConductorProperties(
         @DefaultValue WorkflowTask workflowTask,
         @DefaultValue Reaper reaper,
         @DefaultValue Timers timers,
-        @DefaultValue Outbox outbox) {
+        @DefaultValue Outbox outbox,
+        @DefaultValue Metrics metrics) {
 
     /** @param port 0 = pick a free port (tests) */
     public record Grpc(@DefaultValue("9090") int port, @DefaultValue("10s") Duration shutdownGracePeriod) {
@@ -61,5 +62,12 @@ public record ConductorProperties(
                          @DefaultValue("500") int batchSize,
                          @DefaultValue("conductor.workflow-events") String topic,
                          @DefaultValue("localhost:9094") String bootstrapServers) {
+    }
+
+    /**
+     * @param sampleInterval how often this node samples queue depth, oldest-task age and the outbox backlog
+     *                       from the database (one grouped query); shorter than Prometheus's scrape interval
+     */
+    public record Metrics(@DefaultValue("5s") Duration sampleInterval) {
     }
 }

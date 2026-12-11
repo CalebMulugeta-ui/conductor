@@ -1,5 +1,8 @@
 package dev.conductor.server;
 
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.context.annotation.Bean;
@@ -32,6 +35,32 @@ public class PostgresTestcontainer {
     public static PostgreSQLContainer<?> startedInstance() {
         CONTAINER.start(); // no-op if already running
         return CONTAINER;
+    }
+
+    /**
+     * A JDBC URL for a separate database in the shared container, created on first use. For tests that must
+     * not share rows with other Spring contexts: every cached context keeps running its background scanners
+     * against its database, and a scanner in another context can act on this test's rows (it is another
+     * "engine node"). Use with {@code spring.datasource.url} instead of importing this class.
+     */
+    public static String jdbcUrlForDatabase(String database) {
+        PostgreSQLContainer<?> container = startedInstance();
+        try (Connection c = DriverManager.getConnection(container.getJdbcUrl(), container.getUsername(),
+                container.getPassword())) {
+            boolean exists;
+            try (var check = c.prepareStatement("SELECT 1 FROM pg_database WHERE datname = ?")) {
+                check.setString(1, database);
+                exists = check.executeQuery().next();
+            }
+            if (!exists) {
+                try (var create = c.createStatement()) {
+                    create.execute("CREATE DATABASE \"" + database + "\"");
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("could not create test database " + database, e);
+        }
+        return container.getJdbcUrl().replaceFirst("/[^/?]+(\\?|$)", "/" + database + "$1");
     }
 
     @Bean(destroyMethod = "")

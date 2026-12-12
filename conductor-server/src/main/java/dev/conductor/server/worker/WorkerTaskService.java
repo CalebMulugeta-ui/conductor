@@ -108,11 +108,17 @@ public class WorkerTaskService {
         long deadline = System.nanoTime() + maxWait.toNanos();
         while (true) {
             if (callerGone.getAsBoolean()) {
+                notifier.notifyNow(kind, queue); // we may have consumed a wake-up meant for a task: pass it on
                 return Optional.empty();
             }
             long version = notifier.version(kind, queue);
             Optional<T> result = attempt.get();
             if (result.isPresent()) {
+                // Each wake-up rouses one waiting poll, and Postgres collapses identical NOTIFYs within a
+                // transaction, so there can be more ready tasks than wake-ups. Hand the baton on: the next poll
+                // looks, and if the queue is empty it just waits again. One extra query per task, instead of one
+                // per idle poll.
+                notifier.notifyNow(kind, queue);
                 return result;
             }
             long remainingNanos = deadline - System.nanoTime();

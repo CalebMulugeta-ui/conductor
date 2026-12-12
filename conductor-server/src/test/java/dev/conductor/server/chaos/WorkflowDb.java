@@ -21,7 +21,17 @@ final class WorkflowDb {
     private final EventCodec codec = new EventCodec();
 
     WorkflowDb(PostgreSQLContainer<?> db) {
-        this.jdbc = JdbcClient.create(new DriverManagerDataSource(db.getJdbcUrl(), db.getUsername(), db.getPassword()));
+        this(db, db.getJdbcUrl());
+    }
+
+    /** @param jdbcUrl a database in {@code db}'s server */
+    WorkflowDb(PostgreSQLContainer<?> db, String jdbcUrl) {
+        this.jdbc = JdbcClient.create(new DriverManagerDataSource(jdbcUrl, db.getUsername(), db.getPassword()));
+    }
+
+    /** For queries the helpers above don't cover (benchmarks). */
+    JdbcClient jdbc() {
+        return jdbc;
     }
 
     Map<String, String> statuses(Collection<String> workflowIds) {

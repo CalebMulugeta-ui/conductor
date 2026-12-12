@@ -36,16 +36,28 @@ final class EngineProcess implements AutoCloseable {
 
     private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(1)).build();
 
+    /** JVM flags for crash tests: these JVMs live for seconds, so start fast rather than run fast. */
+    static final List<String> FAST_START = List.of("-Xmx512m", "-XX:TieredStopAtLevel=1");
+
     private final PostgreSQLContainer<?> db;
+    private final String jdbcUrl;
     private final Map<String, String> properties;
+    private final List<String> jvmArgs;
     private final int grpcPort = freePort();
     private final int httpPort = freePort();
     private final Path log;
     private Process process;
 
     EngineProcess(PostgreSQLContainer<?> db, Map<String, String> properties) {
+        this(db, db.getJdbcUrl(), properties, FAST_START);
+    }
+
+    /** @param jdbcUrl a database in {@code db}'s server (e.g. a fresh one per benchmark run) */
+    EngineProcess(PostgreSQLContainer<?> db, String jdbcUrl, Map<String, String> properties, List<String> jvmArgs) {
         this.db = db;
+        this.jdbcUrl = jdbcUrl;
         this.properties = properties;
+        this.jvmArgs = jvmArgs;
         try {
             Path dir = Files.createDirectories(Path.of("target", "engine-logs"));
             this.log = dir.resolve("engine-" + grpcPort + ".log");
@@ -63,15 +75,19 @@ final class EngineProcess implements AutoCloseable {
         return URI.create("http://localhost:" + httpPort + "/api/v1" + path);
     }
 
+    URI actuator(String path) {
+        return URI.create("http://localhost:" + httpPort + "/actuator" + path);
+    }
+
     /** Launches the JVM and blocks until the readiness probe says UP. Returns the startup time. */
     Duration start() {
         long begin = System.nanoTime();
-        List<String> command = new ArrayList<>(List.of(
-                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "-Xmx512m",
-                "-XX:TieredStopAtLevel=1", // faster startup; this JVM lives for seconds
+        List<String> command = new ArrayList<>();
+        command.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
+        command.addAll(jvmArgs);
+        command.addAll(List.of(
                 ConductorServerApplication.class.getName(),
-                "--spring.datasource.url=" + db.getJdbcUrl(),
+                "--spring.datasource.url=" + jdbcUrl,
                 "--spring.datasource.username=" + db.getUsername(),
                 "--spring.datasource.password=" + db.getPassword(),
                 "--server.port=" + httpPort,

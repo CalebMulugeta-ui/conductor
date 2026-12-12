@@ -1,6 +1,5 @@
 """Integration tests run against an engine started with Docker Compose (see README):
 
-    ./mvnw clean package -DskipTests
     docker compose -f deploy/docker-compose.yml --profile engine up -d --build --wait
 
 Without a reachable engine these tests are skipped, unless CONDUCTOR_REQUIRE_ENGINE=1 (CI), where a missing

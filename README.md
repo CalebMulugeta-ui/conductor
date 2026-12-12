@@ -65,8 +65,7 @@ approval and it resumes without redoing finished work
 the real Claude API is opt-in.
 
 ```powershell
-.\mvnw.cmd clean package -DskipTests
-docker compose -f deploy/docker-compose.yml --profile engine up -d --build --wait   # engine on :8080 / :9090
+docker compose -f deploy/docker-compose.yml --profile engine up -d --build --wait   # builds the engine image; :8080 / :9090
 cd sdk-python; .\.venv\Scripts\Activate.ps1
 pytest                                    # unit + integration (conformance, worker, demo kill tests)
 python -m examples.research_agent         # the demo worker; see its README for the curl steps

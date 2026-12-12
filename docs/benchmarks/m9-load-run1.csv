@@ -1,0 +1,8 @@
+timestamp,scenario,nodes,listen_notify,timeout_s,completed,window_s,workflows_per_s,p50_ms,p90_ms,p99_ms,max_ms,in_flight_at_kill,drain_s,first_completion_s,restart_s
+2026-12-12T02:16:22.439980200Z,throughput-1-node,1,true,10,2073,30.0,69.1,791.4,895.6,1013.4,1100.3,,,,
+2026-12-12T02:17:18.284593800Z,throughput-3-nodes,3,true,10,2512,30.0,83.7,437.3,538.1,719.6,872.4,,,,
+2026-12-12T02:18:14.346769Z,throughput-3-nodes-no-notify,3,false,10,2883,30.0,96.0,381.8,461.6,628.2,700.9,,,,
+2026-12-12T02:19:05.236951600Z,throughput-1-node-pool-30,1,true,10,2977,30.0,99.2,437.9,515.6,581.2,652.9,,,,
+2026-12-12T02:20:40.784257Z,recovery-1-node,1,true,10,2066,30.0,68.8,757.7,862.6,957.8,1110.0,54,6.11,4.59,4.30
+2026-12-12T02:22:16.677563800Z,recovery-3-nodes,3,true,10,2363,30.0,78.7,387.9,467.0,673.9,878.5,31,11.55,0.01,0.00
+2026-12-12T02:23:52.832307500Z,recovery-3-nodes-2s-timeouts,3,true,2,2694,30.0,89.7,459.0,551.0,669.8,763.6,39,3.52,0.02,0.00

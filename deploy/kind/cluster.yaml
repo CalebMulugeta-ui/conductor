@@ -1,0 +1,6 @@
+# A one-node kind cluster for the chart's smoke test (deploy/kind/smoke-test.sh). One node is enough: the
+# engine's replicas still run as separate pods (separate JVMs) and coordinate only through Postgres.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane

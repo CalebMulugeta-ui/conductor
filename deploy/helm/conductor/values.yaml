@@ -1,0 +1,67 @@
+# Defaults run everything in-cluster (kind). For a real cluster (deploy/terraform), turn the bundled Postgres off
+# and point database.* at a managed database.
+
+engine:
+  # Engine nodes are stateless and coordinate only through Postgres (SPEC §6.10), so this is just a number.
+  replicas: 2
+  image:
+    repository: conductor-engine
+    tag: dev
+    pullPolicy: IfNotPresent
+  resources:
+    requests: { cpu: 250m, memory: 512Mi }
+    limits: { memory: 768Mi }   # no CPU limit: throttling a JVM stalls its GC and long-polls
+  # Extra environment for the engine (Spring relaxed binding: conductor.reaper.interval -> CONDUCTOR_REAPER_INTERVAL).
+  env: {}
+  # Spans go here over OTLP/HTTP, e.g. http://otel-collector:4318/v1/traces. Empty: spans aren't exported.
+  otlpTracingEndpoint: ""
+  traceSampling: "1.0"
+  # Publish history to Kafka through the outbox (SPEC §4.4). Off by default: the chart doesn't ship a broker.
+  outbox:
+    enabled: false
+    bootstrapServers: ""
+  # Lets Prometheus discover the pods (annotation-based scraping).
+  prometheusScrape: true
+  podDisruptionBudget:
+    minAvailable: 1
+
+service:
+  type: ClusterIP
+  httpPort: 8080   # REST API, actuator
+  grpcPort: 9090   # worker protocol
+
+database:
+  # Used when postgresql.enabled is false. With it on, the URL points at the bundled Postgres.
+  url: ""          # jdbc:postgresql://host:5432/conductor
+  username: conductor
+  # Either a password (stored in a Secret the chart creates) or the name of an existing Secret with key "password".
+  password: conductor
+  existingSecret: ""
+
+# A single Postgres pod with a volume, for local clusters only: no replication, no backups. Use a managed
+# database (RDS) anywhere that matters.
+postgresql:
+  enabled: true
+  image: postgres:17-alpine
+  storage: 1Gi
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 512Mi }
+
+# The research-agent demo worker (mock LLM). The smoke test needs it.
+worker:
+  enabled: true
+  replicas: 1
+  image:
+    repository: conductor-worker
+    tag: dev
+    pullPolicy: IfNotPresent
+  taskQueue: research
+  resources:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { memory: 256Mi }
+
+# `helm test`: runs the demo workflow end to end through the engine Service.
+smokeTest:
+  image: curlimages/curl:8.24.0
+  timeoutSeconds: 120

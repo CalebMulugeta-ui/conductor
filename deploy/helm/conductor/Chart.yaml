@@ -1,0 +1,6 @@
+apiVersion: v2
+name: conductor
+description: Conductor, a durable workflow engine for AI agents. Engine nodes, an optional demo worker, and a Postgres for local clusters.
+type: application
+version: 0.1.0      # the chart's own version
+appVersion: "0.1.0" # the engine version it deploys

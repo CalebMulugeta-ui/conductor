@@ -1,0 +1,17 @@
+{{- $ctx := dict "root" . "component" "engine" -}}
+# One Service for REST clients and gRPC workers. kube-proxy balances per TCP connection; a gRPC worker keeps
+# one long-lived HTTP/2 connection, so each worker sticks to one engine node. That is correct (any node serves
+# any task, and LISTEN/NOTIFY wakes polls across nodes), but load spreads by worker, not by request (SPEC §10).
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "conductor.name" $ctx }}
+  labels:
+    {{- include "conductor.labels" $ctx | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "conductor.selectorLabels" $ctx | nindent 4 }}
+  ports:
+    - { name: http, port: {{ .Values.service.httpPort }}, targetPort: http }
+    - { name: grpc, port: {{ .Values.service.grpcPort }}, targetPort: grpc, appProtocol: grpc }

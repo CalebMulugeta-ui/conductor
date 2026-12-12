@@ -1,0 +1,64 @@
+{{- $ctx := dict "root" . "component" "smoke-test" -}}
+# `helm test <release>`: the demo workflow end to end, from inside the cluster, through the engine Service.
+# Start -> the worker drafts the report (activity with heartbeats) -> the workflow waits for review (durable
+# timer) -> approve with a signal -> publish + notify -> COMPLETED. It exercises the REST API, the gRPC worker
+# protocol, Postgres, timers and signals together, so it fails if any piece of the deployment is broken.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "conductor.name" $ctx }}
+  labels:
+    {{- include "conductor.labels" $ctx | nindent 4 }}
+  annotations:
+    "helm.sh/hook": test
+    # Keep the finished pod (and its logs) until the next run.
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  restartPolicy: Never
+  securityContext:
+    {{- include "conductor.podSecurityContext" . | nindent 4 }}
+  containers:
+    - name: smoke-test
+      image: {{ .Values.smokeTest.image }}
+      securityContext:
+        {{- include "conductor.containerSecurityContext" . | nindent 8 }}
+      env:
+        - name: ENGINE
+          value: "http://{{ include "conductor.name" (dict "root" . "component" "engine") }}:{{ .Values.service.httpPort }}/api/v1"
+        - name: TASK_QUEUE
+          value: {{ .Values.worker.taskQueue | quote }}
+        - name: TIMEOUT
+          value: {{ .Values.smokeTest.timeoutSeconds | quote }}
+      command: ["sh", "-c"]
+      args:
+        - |
+          set -eu
+          # Not $$: Kubernetes reads $$ in args as an escaped "$" before the shell sees it.
+          ID="smoke-$(date +%s)-$(od -An -N2 -tu2 /dev/urandom | tr -d " ")"
+          fail() { echo "FAIL: $1"; echo "history:"; curl -s "$ENGINE/workflows/$ID/history"; echo; exit 1; }
+          # Polls until the response of GET $1 contains $2, for up to TIMEOUT seconds.
+          wait_for() {
+            i=0
+            until curl -sf "$ENGINE$1" | grep -q "$2"; do
+              i=$((i + 1)); [ "$i" -le "$TIMEOUT" ] || fail "no '$2' in $1 after ${TIMEOUT}s"
+              sleep 1
+            done
+          }
+
+          echo "start $ID"
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$ENGINE/workflows" -H 'Content-Type: application/json' \
+            -d "{\"workflowId\": \"$ID\", \"workflowType\": \"ResearchAgent\", \"taskQueue\": \"$TASK_QUEUE\", \"input\": {\"topic\": \"helm smoke test\"}}")
+          [ "$code" = 201 ] || fail "start returned $code"
+
+          echo "wait for the draft and the review timer"
+          wait_for "/workflows/$ID/history" '"TimerStarted"'
+
+          echo "approve"
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$ENGINE/workflows/$ID/signals/review" \
+            -H 'Content-Type: application/json' -H "Idempotency-Key: $ID-approve" -d '{"approved": true, "reviewer": "helm-test"}')
+          [ "$code" = 202 ] || fail "signal returned $code"
+
+          echo "wait for completion"
+          wait_for "/workflows/$ID" '"status":"COMPLETED"'
+          curl -s "$ENGINE/workflows/$ID"; echo
+          echo "PASS: $ID completed"

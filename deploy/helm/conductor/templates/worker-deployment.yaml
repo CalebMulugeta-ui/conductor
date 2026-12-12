@@ -1,0 +1,44 @@
+{{- if .Values.worker.enabled }}
+{{- $ctx := dict "root" . "component" "worker" -}}
+# The research-agent demo worker (mock LLM). Workers hold no state either: scale them freely, kill them any
+# time; an interrupted task is re-delivered after its lease expires.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "conductor.name" $ctx }}
+  labels:
+    {{- include "conductor.labels" $ctx | nindent 4 }}
+spec:
+  replicas: {{ .Values.worker.replicas }}
+  selector:
+    matchLabels:
+      {{- include "conductor.selectorLabels" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "conductor.labels" $ctx | nindent 8 }}
+    spec:
+      securityContext:
+        {{- include "conductor.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: worker
+          image: "{{ .Values.worker.image.repository }}:{{ .Values.worker.image.tag }}"
+          imagePullPolicy: {{ .Values.worker.image.pullPolicy }}
+          args: ["--task-queue", {{ .Values.worker.taskQueue | quote }}]
+          env:
+            - name: CONDUCTOR_GRPC_TARGET
+              value: "{{ include "conductor.name" (dict "root" . "component" "engine") }}:{{ .Values.service.grpcPort }}"
+            {{- with .Values.engine.otlpTracingEndpoint }}
+            # The SDK's OTLP exporter wants the base URL and appends /v1/traces itself.
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ trimSuffix "/v1/traces" . | quote }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.worker.resources | nindent 12 }}
+          securityContext:
+            {{- include "conductor.containerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }   # demo output; the root filesystem is read-only
+      volumes:
+        - { name: tmp, emptyDir: {} }
+{{- end }}

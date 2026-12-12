@@ -84,6 +84,18 @@ docker compose -f deploy/docker-compose.yml --profile engine --profile observabi
 
 Metric names and the trace design: [SPEC.md §8](SPEC.md).
 
+## Kubernetes
+
+The Helm chart (`deploy/helm/conductor`) runs 2 engine nodes, the demo worker and (for local clusters) a Postgres. Its `helm test` runs the demo workflow end to end inside the cluster. Try it on [kind](https://kind.sigs.k8s.io/) (Docker, kind, helm and kubectl needed; free, all local):
+
+```bash
+deploy/kind/smoke-test.sh          # Git Bash on Windows: creates the cluster, builds and loads the images, installs, runs helm test
+kubectl --context kind-conductor port-forward svc/conductor-engine 8080:8080
+kind delete cluster --name conductor
+```
+
+`deploy/terraform` describes the AWS version: a VPC, EKS, RDS Postgres, ECR, and the same chart pointed at RDS. It is checked with `terraform fmt` and `validate` only, never applied here, because it costs money ([deploy/terraform/README.md](deploy/terraform/README.md)). Design: [SPEC.md §9](SPEC.md).
+
 ## Project layout
 | Path | Contents |
 |---|---|
@@ -93,7 +105,7 @@ Metric names and the trace design: [SPEC.md §8](SPEC.md).
 | `conductor-testkit/` | Java test worker for integration and chaos tests |
 | `sdk-python/` | Python SDK, research-agent demo |
 | `conformance/` | Scenarios both SDKs must replay to identical histories |
-| `deploy/` | Docker Compose, (later) Helm and Terraform |
+| `deploy/` | Dockerfiles, Docker Compose, Helm chart, kind smoke test, Terraform |
 | `docs/learning/` | Per-milestone design notes |
 
 ## Roadmap
@@ -105,5 +117,5 @@ Metric names and the trace design: [SPEC.md §8](SPEC.md).
 - [x] M5: Python SDK and AI research-agent demo
 - [x] M6: Multi-node scaling and Kafka event stream
 - [x] M7: Observability
-- [ ] M8: Docker, Helm, Terraform
+- [x] M8: Docker, Helm, Terraform
 - [ ] M9: Load testing and benchmarks

@@ -80,3 +80,56 @@ jobs:
       - name: Engine logs on failure
         if: failure()
         run: docker compose -f deploy/docker-compose.yml --profile engine logs engine
+
+  # M8: both images build from a clean checkout, the chart lints, and it installs on a real (kind) cluster
+  # where `helm test` runs the demo workflow end to end. Free: kind runs inside the runner's Docker.
+  kubernetes:
+    name: Images, Helm chart on kind
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v5
+
+      - name: Helm lint
+        run: helm lint --strict deploy/helm/conductor
+
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: conductor
+          config: deploy/kind/cluster.yaml
+
+      # Builds both images, loads them into kind, installs the chart and runs `helm test`.
+      - name: Install the chart and run the smoke test
+        run: deploy/kind/smoke-test.sh
+
+      - name: Cluster state on failure
+        if: failure()
+        run: |
+          kubectl get pods -o wide
+          kubectl describe pods
+          kubectl logs -l app.kubernetes.io/instance=conductor --all-containers --tail=200 --prefix
+
+  # Terraform is checked, never planned or applied: those need AWS credentials and cost money.
+  terraform:
+    name: Terraform fmt and validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: deploy/terraform
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: hashicorp/setup-terraform@v4
+
+      - name: Format
+        run: terraform fmt -check -recursive
+
+      - name: Validate
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate

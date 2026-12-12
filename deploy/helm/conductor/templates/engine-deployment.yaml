@@ -1,0 +1,91 @@
+{{- $ctx := dict "root" . "component" "engine" -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "conductor.name" $ctx }}
+  labels:
+    {{- include "conductor.labels" $ctx | nindent 4 }}
+spec:
+  replicas: {{ .Values.engine.replicas }}
+  selector:
+    matchLabels:
+      {{- include "conductor.selectorLabels" $ctx | nindent 6 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0   # start a new pod, wait until it's ready, then stop an old one
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        {{- include "conductor.labels" $ctx | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/engine-configmap.yaml") . | sha256sum }}
+        {{- if .Values.engine.prometheusScrape }}
+        prometheus.io/scrape: "true"
+        prometheus.io/path: /actuator/prometheus
+        prometheus.io/port: {{ .Values.service.httpPort | quote }}
+        {{- end }}
+    spec:
+      securityContext:
+        {{- include "conductor.podSecurityContext" . | nindent 8 }}
+      # Spring's graceful shutdown finishes in-flight requests; workers retry reports that hit a stopping node
+      # (SPEC §5.2), and an interrupted lease is re-delivered when it expires.
+      terminationGracePeriodSeconds: 45
+      {{- if .Values.postgresql.enabled }}
+      initContainers:
+        # Wait for the bundled Postgres instead of crash-looping (with growing back-off) until it's up.
+        # -U is required: this runs as UID 10001, which has no passwd entry in the image, so libpq can't
+        # derive a default user name and pg_isready reports "no attempt" forever.
+        - name: wait-for-postgres
+          image: {{ .Values.postgresql.image }}
+          command: ["sh", "-c", "until pg_isready -h {{ include "conductor.name" (dict "root" . "component" "postgres") }} -p 5432 -U {{ .Values.database.username }}; do sleep 1; done"]
+          securityContext:
+            {{- include "conductor.containerSecurityContext" . | nindent 12 }}
+      {{- end }}
+      containers:
+        - name: engine
+          image: "{{ .Values.engine.image.repository }}:{{ .Values.engine.image.tag }}"
+          imagePullPolicy: {{ .Values.engine.image.pullPolicy }}
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: grpc, containerPort: 9090 }
+          envFrom:
+            - configMapRef:
+                name: {{ include "conductor.name" $ctx }}
+          env:
+            - name: CONDUCTOR_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "conductor.dbSecretName" . }}
+                  key: password
+          # Spring Boot's probe groups (application.yml: management.endpoint.health.probes.enabled).
+          # Startup: JVM start + Flyway can take a while; liveness checks start only after it passes.
+          startupProbe:
+            httpGet: { path: /actuator/health/liveness, port: http }
+            periodSeconds: 2
+            failureThreshold: 60
+          # Liveness: restart a wedged JVM. It doesn't check the database, so a DB outage doesn't restart
+          # every node at once.
+          livenessProbe:
+            httpGet: { path: /actuator/health/liveness, port: http }
+            periodSeconds: 10
+            failureThreshold: 3
+          # Readiness: take the node out of the Service while it can't serve.
+          readinessProbe:
+            httpGet: { path: /actuator/health/readiness, port: http }
+            periodSeconds: 5
+            failureThreshold: 3
+          lifecycle:
+            # Keep serving for a few seconds after the pod is marked terminating, while kube-proxy removes it
+            # from the Service, so no new connection lands on a JVM that has started shutting down.
+            preStop:
+              sleep: { seconds: 5 }
+          resources:
+            {{- toYaml .Values.engine.resources | nindent 12 }}
+          securityContext:
+            {{- include "conductor.containerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }   # Tomcat's work dir; the root filesystem is read-only
+      volumes:
+        - { name: tmp, emptyDir: {} }

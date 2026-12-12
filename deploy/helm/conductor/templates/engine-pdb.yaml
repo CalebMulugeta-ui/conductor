@@ -1,0 +1,15 @@
+{{- if gt (int .Values.engine.replicas) 1 }}
+{{- $ctx := dict "root" . "component" "engine" -}}
+# Voluntary disruptions (node drains, cluster upgrades) never take every engine node down at once.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "conductor.name" $ctx }}
+  labels:
+    {{- include "conductor.labels" $ctx | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.engine.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "conductor.selectorLabels" $ctx | nindent 6 }}
+{{- end }}

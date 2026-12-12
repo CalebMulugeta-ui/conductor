@@ -1,0 +1,25 @@
+{{- $ctx := dict "root" . "component" "engine" -}}
+# Non-secret engine settings as environment variables. The Deployment's pods are annotated with this file's
+# checksum, so changing a value rolls the pods (env is only read at JVM start).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "conductor.name" $ctx }}
+  labels:
+    {{- include "conductor.labels" $ctx | nindent 4 }}
+data:
+  CONDUCTOR_DB_URL: {{ include "conductor.dbUrl" . | quote }}
+  CONDUCTOR_DB_USER: {{ .Values.database.username | quote }}
+  CONDUCTOR_TRACE_SAMPLING: {{ .Values.engine.traceSampling | quote }}
+  CONDUCTOR_OUTBOX_ENABLED: {{ .Values.engine.outbox.enabled | quote }}
+  {{- with .Values.engine.outbox.bootstrapServers }}
+  CONDUCTOR_OUTBOX_BOOTSTRAPSERVERS: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.engine.otlpTracingEndpoint }}
+  MANAGEMENT_OTLP_TRACING_ENDPOINT: {{ . | quote }}
+  {{- end }}
+  # JSON logs with workflow_id / task_id / traceId fields (SPEC §8.3), for a log collector to parse.
+  LOGGING_STRUCTURED_FORMAT_CONSOLE: logstash
+  {{- range $k, $v := .Values.engine.env }}
+  {{ $k }}: {{ $v | quote }}
+  {{- end }}

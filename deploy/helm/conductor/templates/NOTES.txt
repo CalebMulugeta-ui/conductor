@@ -1,0 +1,13 @@
+Conductor is starting: {{ .Values.engine.replicas }} engine node(s){{ if .Values.worker.enabled }}, the demo worker{{ end }}{{ if .Values.postgresql.enabled }} and a local Postgres{{ end }}.
+
+Run the end-to-end smoke test (the demo workflow, inside the cluster):
+  helm test {{ .Release.Name }} --logs
+
+Reach the REST API from your machine:
+  kubectl port-forward svc/{{ include "conductor.name" (dict "root" . "component" "engine") }} 8080:{{ .Values.service.httpPort }}
+  curl localhost:8080/actuator/health
+{{- if .Values.postgresql.enabled }}
+
+The bundled Postgres is for local clusters only (one pod, no backups). Use postgresql.enabled=false and
+database.url / database.existingSecret for anything real.
+{{- end }}

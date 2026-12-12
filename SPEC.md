@@ -463,9 +463,33 @@ Run it with `docker compose -f deploy/docker-compose.yml --profile engine --prof
 - The compose engine logs Spring Boot structured JSON (`LOGGING_STRUCTURED_FORMAT_CONSOLE=logstash`); MDC entries become top-level fields. Local runs keep the readable console format.
 
 ## 9. Deployment (M8)
-- Multi-stage Dockerfile (Maven build → `eclipse-temurin:21-jre`), non-root user.
-- Helm chart: engine Deployment (N replicas, readiness and liveness via actuator), Service, ConfigMap, Postgres dependency for local use. Tested on **kind**.
-- Terraform: VPC, EKS, RDS Postgres (Multi-AZ optional), with the Helm release applied via the Helm provider. **Only `terraform fmt`/`validate` are run. `plan`/`apply` are never run without explicit approval, because they cost money.**
+
+### 9.1 Images
+- **Engine** (`deploy/engine.Dockerfile`): multi-stage. The JDK stage compiles with the Maven wrapper (a BuildKit cache mount keeps `~/.m2` between builds) and splits the boot jar into layers (dependencies, loader, snapshot dependencies, application); the runtime stage is `eclipse-temurin:21-jre` with those layers, so a code change ships only the application layer. No JDK or Maven needed on the host; compose and CI build the same image.
+- **Demo worker** (`deploy/worker.Dockerfile`): `python:3.11-slim`, the SDK with the `otel` extra, and `examples/`. Mock LLM unless started with `--llm claude`.
+- Both run as UID 10001. `.dockerignore` is an allowlist, so a new file stays out of every image unless added on purpose.
+
+### 9.2 Helm chart (`deploy/helm/conductor`)
+- **Engine Deployment**, 2 replicas by default (stateless nodes, §6.10).
+  - Probes come from Spring Boot's groups: a startup probe (JVM start plus Flyway), liveness (doesn't check the DB, so a DB outage doesn't restart every node), and readiness.
+  - Rolling updates use `maxUnavailable: 0`, and a 5 s `preStop` sleep lets kube-proxy stop routing to a pod before its JVM shuts down.
+  - A PodDisruptionBudget keeps a node up during drains.
+  - Flyway's own lock makes concurrent startup migrations safe.
+- **One Service** serves REST (8080) and gRPC (9090). Settings live in a ConfigMap (the pods carry its checksum, so a change rolls them); the DB password is in a Secret or `database.existingSecret`.
+- **Optional, for local clusters:** a single-pod Postgres StatefulSet (`postgresql.enabled`) and the demo worker (`worker.enabled`). No third-party chart dependency.
+- **Hardening:** every pod runs as non-root, with a read-only root filesystem (an `emptyDir` on `/tmp`), no capabilities and the RuntimeDefault seccomp profile.
+- **`helm test`** runs the demo workflow end to end inside the cluster, through the Service: start → draft → review timer → approval signal → publish → `COMPLETED`.
+  - `deploy/kind/smoke-test.sh` creates a kind cluster, loads the images, installs the chart and runs the test, locally and in CI.
+  - Checked by breaking the deployment: with the worker scaled to zero, the test fails.
+
+### 9.3 Terraform (`deploy/terraform`)
+- **VPC** over three AZs, three tiers: public (load balancers, NAT), private (nodes and pods), database (no internet route). One NAT gateway by default (`single_nat_gateway`).
+- **EKS** (`terraform-aws-modules/eks` 21.x) with a managed node group in the private subnets, EKS access entries, and core add-ons.
+- **RDS** Postgres 17: encrypted, 7-day backups, reachable only from the node security group, Multi-AZ optional, deletion protection on.
+- **ECR** repositories with immutable tags and scan-on-push.
+- **The same Helm chart**, applied with the Helm provider, with `postgresql.enabled=false` and RDS as the database.
+- State goes in an encrypted S3 backend (commented template; it holds the DB password). The provider lock file is committed.
+- **Only `terraform fmt`/`validate` are run (locally and in CI). `plan`/`apply` are never run without explicit approval, because they cost money.**
 
 ## 10. Known limitations (and the standard fixes)
 | Limitation | Impact | Standard fix (not built) |
@@ -481,6 +505,9 @@ Run it with `docker compose -f deploy/docker-compose.yml --profile engine --prof
 | Queue gauges come from a `GROUP BY` query on every node every 5s | Small fixed DB load per node, growing with nodes | Sample on the outbox-relay leader only, or keep counts in a table |
 | Span start/end times come from each node's clock | Slight ordering skew between spans from different hosts in Jaeger (persistence still uses DB time) | NTP; it affects only the trace view |
 | A workflow's trace can last days | Some backends drop or split very long traces | A new trace per workflow task, linked to the start span |
+| Kubernetes Services balance per TCP connection, and a gRPC worker keeps one connection | Each worker sticks to one engine node: load spreads by worker, not by request (correct either way) | Client-side round-robin over a headless Service, or an L7 proxy (Envoy, a service mesh) |
+| The chart ships no Kafka | The outbox relay is off in Kubernetes unless pointed at an external broker | Amazon MSK or a Kafka operator (Strimzi), then `engine.outbox.*` |
+| The DB password is in Terraform state and the Helm release | Anyone who can read state or the release Secret can read it | RDS-managed master password in Secrets Manager, synced into the cluster with External Secrets; or IAM database authentication |
 
 ---
 

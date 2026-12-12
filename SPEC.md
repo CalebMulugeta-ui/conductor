@@ -518,71 +518,71 @@ Run it with `docker compose -f deploy/docker-compose.yml --profile engine --prof
 Every milestone is built test-first, ends with `.\mvnw.cmd verify` (and `pytest` where relevant) green, is committed in small commits, and ends with `docs/learning/milestone-N.md`.
 
 ### M0: Scaffold
-- [ ] Maven wrapper plus a multi-module parent POM (`conductor-core`, `conductor-proto`, `conductor-server`, `conductor-testkit`) with pinned versions (Java 21, Spring Boot 3.5.x).
-- [ ] `docker-compose.yml` with Postgres 17 (healthcheck, named volume). `docker compose up -d` brings it up healthy.
-- [ ] The Spring Boot app starts against compose Postgres, and `/actuator/health` returns `UP`.
-- [ ] One smoke test per module. A Testcontainers test proves the app context starts against real Postgres.
-- [ ] GitHub Actions: `mvn verify` on push/PR (ubuntu, Temurin 21, Maven cache). Testcontainers runs there.
-- [ ] README skeleton, `.gitignore`, `.editorconfig`.
+- [x] Maven wrapper plus a multi-module parent POM (`conductor-core`, `conductor-proto`, `conductor-server`, `conductor-testkit`) with pinned versions (Java 21, Spring Boot 3.5.x).
+- [x] `docker-compose.yml` with Postgres 17 (healthcheck, named volume). `docker compose up -d` brings it up healthy.
+- [x] The Spring Boot app starts against compose Postgres, and `/actuator/health` returns `UP`.
+- [x] One smoke test per module. A Testcontainers test proves the app context starts against real Postgres.
+- [x] GitHub Actions: `mvn verify` on push/PR (ubuntu, Temurin 21, Maven cache). Testcontainers runs there.
+- [x] README skeleton, `.gitignore`, `.editorconfig`.
 
 ### M1: Workflow model, event-sourced persistence, REST API
-- [ ] `conductor-core`: event records, `WorkflowState` reducer (fold events → state), validation of illegal transitions. Pure unit tests cover every event type and each illegal sequence.
-- [ ] Flyway `V1` migration for `workflow_executions`, `workflow_events` and `tasks`.
-- [ ] `EventStore`: append within a transaction, read history in order. Integration tests: contiguous seqs, a duplicate seq is rejected, a concurrent append to one workflow is serialized.
-- [ ] REST: `POST /workflows` (idempotent on `workflowId`), `GET /workflows/{id}`, `GET /workflows/{id}/history`. MockMvc tests plus a full-stack Testcontainers test.
-- [ ] Starting a workflow atomically creates the execution, the two initial events and a pending workflow task (verified by a test that forces a failure mid-transaction and asserts nothing persisted).
+- [x] `conductor-core`: event records, `WorkflowState` reducer (fold events → state), validation of illegal transitions. Pure unit tests cover every event type and each illegal sequence.
+- [x] Flyway `V1` migration for `workflow_executions`, `workflow_events` and `tasks`.
+- [x] `EventStore`: append within a transaction, read history in order. Integration tests: contiguous seqs, a duplicate seq is rejected, a concurrent append to one workflow is serialized.
+- [x] REST: `POST /workflows` (idempotent on `workflowId`), `GET /workflows/{id}`, `GET /workflows/{id}/history`. MockMvc tests plus a full-stack Testcontainers test.
+- [x] Starting a workflow atomically creates the execution, the two initial events and a pending workflow task (verified by a test that forces a failure mid-transaction and asserts nothing persisted).
 
 ### M2: gRPC worker protocol
-- [ ] The `.proto` contract compiles. gRPC server on virtual threads, gracefully shut down by Spring.
-- [ ] Poll/complete/fail for workflow and activity tasks, with long polling and `SKIP LOCKED` dequeue.
-- [ ] Leases with fencing tokens. A completion with a stale token is rejected (test).
-- [ ] Heartbeats extend leases. The lease reaper expires dead leases.
-- [ ] Retry with exponential backoff and jitter. The backoff calculator is unit-tested, and an integration test shows an activity that fails twice and succeeds on attempt 3 with the expected `visible_at` spacing.
-- [ ] start-to-close, heartbeat and schedule-to-close timeouts each have a dedicated test.
-- [ ] The Java testkit runs a 3-activity workflow end to end through gRPC.
-- [ ] One-outstanding-workflow-task rule enforced (test: an activity completes while a workflow task is in flight → exactly one follow-up workflow task).
+- [x] The `.proto` contract compiles. gRPC server on virtual threads, gracefully shut down by Spring.
+- [x] Poll/complete/fail for workflow and activity tasks, with long polling and `SKIP LOCKED` dequeue.
+- [x] Leases with fencing tokens. A completion with a stale token is rejected (test).
+- [x] Heartbeats extend leases. The lease reaper expires dead leases.
+- [x] Retry with exponential backoff and jitter. The backoff calculator is unit-tested, and an integration test shows an activity that fails twice and succeeds on attempt 3 with the expected `visible_at` spacing.
+- [x] start-to-close, heartbeat and schedule-to-close timeouts each have a dedicated test.
+- [x] The Java testkit runs a 3-activity workflow end to end through gRPC.
+- [x] One-outstanding-workflow-task rule enforced (test: an activity completes while a workflow task is in flight → exactly one follow-up workflow task).
 
 ### M3: Crash recovery, replay, fault injection
-- [ ] Replay with determinism checks in the testkit. A non-deterministic workflow yields `WorkflowTaskFailed` with a clear cause.
-- [ ] Fault-injection harness: kill workers mid-activity, mid-workflow-task and between side effect and completion. Kill the engine process (SIGKILL / TerminateProcess, not a graceful shutdown) and restart it against the same DB.
-- [ ] **Chaos test:** run ≥200 workflows while randomly killing workers and restarting engine nodes. Assert that every workflow reaches `COMPLETED`, has exactly one `WorkflowExecutionCompleted`, has contiguous history seqs, and that a history invariant checker passes on all histories.
-- [ ] Activity side-effect counter demonstrates at-least-once execution and dedup via the idempotency key.
-- [ ] Recovery time (engine restart → workflows progressing again) is measured and logged, an input for M9.
+- [x] Replay with determinism checks in the testkit. A non-deterministic workflow yields `WorkflowTaskFailed` with a clear cause.
+- [x] Fault-injection harness: kill workers mid-activity, mid-workflow-task and between side effect and completion. Kill the engine process (SIGKILL / TerminateProcess, not a graceful shutdown) and restart it against the same DB.
+- [x] **Chaos test:** run ≥200 workflows while randomly killing workers and restarting engine nodes. Assert that every workflow reaches `COMPLETED`, has exactly one `WorkflowExecutionCompleted`, has contiguous history seqs, and that a history invariant checker passes on all histories.
+- [x] Activity side-effect counter demonstrates at-least-once execution and dedup via the idempotency key.
+- [x] Recovery time (engine restart → workflows progressing again) is measured and logged, an input for M9.
 
 ### M4: Sagas, durable timers, signals
-- [ ] `StartTimer`/`CancelTimer` commands, `timers` table, timer firer. Test: a timer survives an engine restart and fires once.
-- [ ] Signals REST endpoint plus `SignalReceived`. Tests cover a signal before the wait (buffered), a signal after the wait, and a signal to a closed workflow (409).
-- [ ] Wait-for-signal with timeout: both race outcomes are deterministic on replay.
-- [ ] Saga helper in the testkit. Test: step 3 fails → compensations 2 and 1 run in reverse order, each retried on failure.
+- [x] `StartTimer`/`CancelTimer` commands, `timers` table, timer firer. Test: a timer survives an engine restart and fires once.
+- [x] Signals REST endpoint plus `SignalReceived`. Tests cover a signal before the wait (buffered), a signal after the wait, and a signal to a closed workflow (409).
+- [x] Wait-for-signal with timeout: both race outcomes are deterministic on replay.
+- [x] Saga helper in the testkit. Test: step 3 fails → compensations 2 and 1 run in reverse order, each retried on failure.
 - [ ] (Stretch, not built) workflow cancellation.
 
 ### M5: Python SDK and AI research-agent demo
-- [ ] `sdk-python` package: decorators, deterministic replay driver, worker, client, `Saga`, `wait_for_signal`, `sleep`, heartbeats.
-- [ ] pytest unit tests for the replay driver (no server). Integration tests against an engine started with Docker Compose.
-- [ ] Cross-language conformance: the same workflow scenarios pass with the Java testkit and the Python SDK.
-- [ ] Demo runs end to end with the mock LLM: start → draft → approve via `curl` → publish. Killing the Python worker mid-run and restarting it resumes the workflow correctly.
-- [ ] CI runs the Python tests.
+- [x] `sdk-python` package: decorators, deterministic replay driver, worker, client, `Saga`, `wait_for_signal`, `sleep`, heartbeats.
+- [x] pytest unit tests for the replay driver (no server). Integration tests against an engine started with Docker Compose.
+- [x] Cross-language conformance: the same workflow scenarios pass with the Java testkit and the Python SDK.
+- [x] Demo runs end to end with the mock LLM: start → draft → approve via `curl` → publish. Killing the Python worker mid-run and restarting it resumes the workflow correctly.
+- [x] CI runs the Python tests.
 
 ### M6: Horizontal scaling and the Kafka event stream
-- [ ] Multi-node test: 3 engine nodes on one DB. Each task is leased by exactly one node (no double dispatch). Killing a node loses nothing.
-- [ ] Background scanners are safe on N nodes (`SKIP LOCKED`). Test: a timer fires exactly once with 3 nodes.
-- [ ] Transactional outbox plus relay → Kafka topic `conductor.workflow-events`, keyed by `workflow_id` for per-workflow ordering. Test: every committed event is published, and per-workflow order is preserved (consumers dedupe on `(workflow_id, seq)`, since delivery is at-least-once).
-- [ ] Kafka (KRaft mode, no ZooKeeper) added to Docker Compose.
-- [ ] (Optional) `LISTEN/NOTIFY` poll wakeups, with measured latency impact.
+- [x] Multi-node test: 3 engine nodes on one DB. Each task is leased by exactly one node (no double dispatch). Killing a node loses nothing.
+- [x] Background scanners are safe on N nodes (`SKIP LOCKED`). Test: a timer fires exactly once with 3 nodes.
+- [x] Transactional outbox plus relay → Kafka topic `conductor.workflow-events`, keyed by `workflow_id` for per-workflow ordering. Test: every committed event is published, and per-workflow order is preserved (consumers dedupe on `(workflow_id, seq)`, since delivery is at-least-once).
+- [x] Kafka (KRaft mode, no ZooKeeper) added to Docker Compose.
+- [x] (Optional) `LISTEN/NOTIFY` poll wakeups, with measured latency impact.
 
 ### M7: Observability
-- [ ] Prometheus metrics from §8 exposed at `/actuator/prometheus`, verified by a test.
-- [ ] OTel traces propagated across engine → worker (Java and Python) for one workflow, visible in Jaeger.
-- [ ] Compose stack: Prometheus, Grafana (provisioned datasource and dashboard), OTel Collector, Jaeger.
-- [ ] Structured JSON logs with workflow/trace IDs.
+- [x] Prometheus metrics from §8 exposed at `/actuator/prometheus`, verified by a test.
+- [x] OTel traces propagated across engine → worker (Java and Python) for one workflow, visible in Jaeger.
+- [x] Compose stack: Prometheus, Grafana (provisioned datasource and dashboard), OTel Collector, Jaeger.
+- [x] Structured JSON logs with workflow/trace IDs.
 
 ### M8: Deployment
-- [ ] Dockerfiles for the engine and the Python demo worker. Images build in CI.
-- [ ] Helm chart installs on kind. A smoke test runs the demo workflow in-cluster. `helm lint` passes in CI.
-- [ ] Terraform for VPC, EKS and RDS passes `terraform fmt -check` and `terraform validate` in CI. **No `plan`/`apply` without explicit approval.**
+- [x] Dockerfiles for the engine and the Python demo worker. Images build in CI.
+- [x] Helm chart installs on kind. A smoke test runs the demo workflow in-cluster. `helm lint` passes in CI.
+- [x] Terraform for VPC, EKS and RDS passes `terraform fmt -check` and `terraform validate` in CI. **No `plan`/`apply` without explicit approval.**
 
 ### M9: Load test and polish
-- [ ] Load generator measures **throughput** (workflows/s completed), **p50/p99 start-to-complete latency** for a 3-activity workflow, and **recovery time** after killing an engine node under load, at 1 and 3 engine nodes.
-- [ ] Results recorded in `docs/benchmarks.md` with hardware, configuration and the raw numbers.
-- [ ] Architecture diagram, polished README (quickstart, design overview, guarantees, limitations).
-- [ ] Resume bullets in `docs/resume.md` that cite **only measured numbers** from `docs/benchmarks.md`.
+- [x] Load generator measures **throughput** (workflows/s completed), **p50/p99 start-to-complete latency** for a 3-activity workflow, and **recovery time** after killing an engine node under load, at 1 and 3 engine nodes.
+- [x] Results recorded in `docs/benchmarks.md` with hardware, configuration and the raw numbers.
+- [x] Architecture diagram, polished README (quickstart, design overview, guarantees, limitations).
+- [x] Resume bullets in `docs/resume.md` that cite **only measured numbers** from `docs/benchmarks.md`.

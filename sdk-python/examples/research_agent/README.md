@@ -22,10 +22,9 @@ All of this is covered by `tests/integration/test_research_agent.py`.
 
 ## Run it
 
-Requires Docker, JDK 21 (to build the engine jar) and the SDK venv (see `sdk-python/README`). From the repo root:
+Requires Docker and the SDK venv (see `sdk-python/README`). From the repo root:
 
 ```bash
-./mvnw clean package -DskipTests
 docker compose -f deploy/docker-compose.yml --profile engine up -d --build --wait
 ```
 

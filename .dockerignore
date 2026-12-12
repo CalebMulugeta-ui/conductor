@@ -1,6 +1,22 @@
-# Send only what images need: the build context is the repo root.
+# Send only what images need: the build context is the repo root. An allowlist, so a new file (a secret,
+# a 2 GB benchmark dump) stays out of every image unless someone adds it here on purpose.
 **
-!conductor-server/target/conductor-server-*.jar
+
+# Engine image (deploy/engine.Dockerfile) compiles from source.
+!mvnw
+!.mvn/wrapper/maven-wrapper.properties
+!pom.xml
+!conductor-core/pom.xml
+!conductor-core/src/main/**
+!conductor-proto/pom.xml
+!conductor-proto/src/main/**
+!conductor-server/pom.xml
+!conductor-server/src/main/**
+!conductor-testkit/pom.xml
+
+# Demo worker image (deploy/worker.Dockerfile).
 !sdk-python/pyproject.toml
+!sdk-python/README.md
 !sdk-python/src/**
 !sdk-python/examples/**
+**/__pycache__/

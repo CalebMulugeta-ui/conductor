@@ -33,6 +33,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 
@@ -52,6 +53,10 @@ import org.springframework.test.context.DynamicPropertySource;
         "management.tracing.sampling.probability=1.0",
         "conductor.reaper.interval=50ms"})
 @AutoConfigureObservability
+// Closed after the class: no other test can reuse this context (its own database and observability
+// settings), and a cached context keeps its connection pool open until the JVM exits. Three of them held
+// ~33 of Postgres's 100 connections and starved MultiNodeIT's engine JVMs on CI.
+@DirtiesContext
 class LogCorrelationIT {
 
     @DynamicPropertySource

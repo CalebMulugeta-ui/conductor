@@ -67,16 +67,26 @@ class LoadBenchmarkIT {
      * @param timeout the workflow-task timeout and every activity's start-to-close timeout: how long a lease
      *                held through a dead node takes to expire
      * @param kill    SIGKILL a node after the measurement window (1 node: restart it; 3 nodes: leave it dead)
+     * @param engine  extra engine settings for this scenario
      */
-    record Scenario(String name, int nodes, boolean listenNotify, Duration timeout, boolean kill) {
+    record Scenario(String name, int nodes, boolean listenNotify, Duration timeout, boolean kill,
+                    Map<String, String> engine) {
+        Scenario(String name, int nodes, boolean listenNotify, Duration timeout, boolean kill) {
+            this(name, nodes, listenNotify, timeout, kill, Map.of());
+        }
     }
 
+    private static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(10);
+
     private static final List<Scenario> SCENARIOS = List.of(
-            new Scenario("throughput-1-node", 1, true, Duration.ofSeconds(10), false),
-            new Scenario("throughput-3-nodes", 3, true, Duration.ofSeconds(10), false),
-            new Scenario("throughput-3-nodes-no-notify", 3, false, Duration.ofSeconds(10), false),
-            new Scenario("recovery-1-node", 1, true, Duration.ofSeconds(10), true),
-            new Scenario("recovery-3-nodes", 3, true, Duration.ofSeconds(10), true),
+            new Scenario("throughput-1-node", 1, true, DEFAULT_TIMEOUT, false),
+            new Scenario("throughput-3-nodes", 3, true, DEFAULT_TIMEOUT, false),
+            new Scenario("throughput-3-nodes-no-notify", 3, false, DEFAULT_TIMEOUT, false),
+            // The diagnosis found the 10-connection pool to be the limit; how much does a bigger one buy?
+            new Scenario("throughput-1-node-pool-30", 1, true, DEFAULT_TIMEOUT, false,
+                    Map.of("spring.datasource.hikari.maximum-pool-size", "30")),
+            new Scenario("recovery-1-node", 1, true, DEFAULT_TIMEOUT, true),
+            new Scenario("recovery-3-nodes", 3, true, DEFAULT_TIMEOUT, true),
             new Scenario("recovery-3-nodes-2s-timeouts", 3, true, Duration.ofSeconds(2), true));
 
     @Test
@@ -94,6 +104,7 @@ class LoadBenchmarkIT {
         Map<String, String> settings = new HashMap<>();
         settings.put("conductor.workflow-task.timeout", s.timeout().toMillis() + "ms");
         settings.put("conductor.poll.listen-notify", String.valueOf(s.listenNotify()));
+        settings.putAll(s.engine());
         // Experiments: -Dbench.engine="key=value,key=value" adds or overrides engine settings for every scenario.
         for (String kv : System.getProperty("bench.engine", "").split(",")) {
             if (kv.contains("=")) {
